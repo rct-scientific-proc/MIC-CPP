@@ -23,6 +23,7 @@
 // /meta of a checkpoint:
 //   arch                 "resnet18" | "resnet34" | "resnet50" | "tiny"
 //   classes              class names in label order; the last is hard_negative
+//   hard_negative_index  the index of hard_negative: always the last class
 //   in_channels          channels of the model input (3 unless the dataset
 //                        has neither 1 nor 3 bands)
 //   input_size           [height, width] the images are resized to

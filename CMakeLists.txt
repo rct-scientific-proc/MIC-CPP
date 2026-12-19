@@ -246,7 +246,7 @@ if(MIC_BUILD_TESTS)
   add_test(NAME h5 COMMAND mic_h5_test "${MIC_TEST_FIXTURES}")
 
   add_executable(mic_ckpt_test tests/ckpt_test.cpp)
-  target_link_libraries(mic_ckpt_test PRIVATE mic_ckpt nlohmann_json::nlohmann_json
+  target_link_libraries(mic_ckpt_test PRIVATE mic_ckpt mic_kit nlohmann_json::nlohmann_json
                                               mic_warnings)
   add_test(NAME checkpoint COMMAND mic_ckpt_test "${MIC_TEST_FIXTURES}")
 
