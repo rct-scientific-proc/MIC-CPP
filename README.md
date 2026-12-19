@@ -1,18 +1,16 @@
 # mic - C++ port
 
-A command-line port of the trainer to C++20 on LibTorch, built with CMake and
-vcpkg. Reports and figures stay in Python; this tree only ever produces the
-`mic` executable.
+A command-line port of the MIC trainer to C++20 on LibTorch, built with CMake
+and vcpkg. Reports and figures stay in Python, in the trainer's own
+repository; this one only ever produces the `mic` executable.
 
-Nothing in this tree runs Python: not `mic`, not the build, not the tests.
-`mic` starts no other program at all, and nothing it does needs Python
-first: it trains from the ImageNet weights as PyTorch publishes them, and it
-searches for hyper-parameters itself. The Python files here are tools a
-person runs by hand: `tools/pt_to_mic.py` converts the Python trainer's
-checkpoints, and the scripts in `tests/` write the test files. `mic` and the
-Python trainer are two programs. Neither needs the other; the Python programs
-in the repository's root that read what `mic` writes are a convenience
-([From Python](#from-python)).
+Nothing here runs Python: not `mic`, not the build, not the tests. `mic`
+starts no other program at all, and nothing it does needs Python first: it
+trains from the ImageNet weights as PyTorch publishes them, and it searches
+for hyper-parameters itself. `mic` and the Python trainer are two programs.
+Neither needs the other; the Python programs of the trainer's repository that
+read what `mic` writes, and its converter of old checkpoints, are a
+convenience ([From Python](#from-python)).
 
 **Status: phase 9.** The build, the LibTorch/CUDA link and the training
 primitives are in place (phase 0); a `.h5` dataset is checked against
@@ -28,12 +26,11 @@ backbone, classifier re-training, confidence weights, and flips and rotations
 as augmentations (phase 6). The Python side reads what `mic train` writes:
 `report.py`, `evaluate.py` and `inference.py` take a `.ckpt.h5`, and
 `mic_optuna.py` runs a hyper-parameter search by starting `mic train` once
-per trial (phase 7). A GitHub workflow builds the CPU presets on both systems
-and runs the tests (phase 8). `mic` reads PyTorch's `.pth` weights files
+per trial (phase 7). The CPU presets build and pass the tests on both systems
+(phase 8). `mic` reads PyTorch's `.pth` weights files
 itself, and `mic search` is a hyper-parameter search of its own (phase 9).
-The Python trainer, `train.py`, is still in the repository: the test files
-are written with it, and it has the augmentations and plugins `mic train`
-leaves out.
+The Python trainer, `train.py`, lives on in its own repository: it has the
+augmentations and plugins `mic train` leaves out.
 
 | Subcommand | What it does |
 |---|---|
@@ -45,7 +42,7 @@ leaves out.
 | `mic ckptinfo FILE` | What a checkpoint or weights file holds: network, classes, input size, thresholds. `--verify` rebuilds the network and runs the file's self-test. Also takes a PyTorch state dict (`.pth`), and says whether it fits the network |
 | `mic evaluate CKPT H5` | Scores a checkpoint on one split at the threshold stored in it: `--split`, `--batch-size`, `--device`, `--threads`, `--amp`, `--out-dir` |
 | `mic infer CKPT IMG...` | Slides a window over whole images (PNG, JPEG, BMP, TIFF) and reports the windows the checkpoint accepts: `--window-width`, `--window-height`, `--stride-x`, `--stride-y`, `--gt`, `--windows`, `--grayscale`, `-r`, `--no-amp`, `--out-dir` |
-| `mic train H5` | Trains ResNet-18/34/50 on a dataset file: reach the recall target on the genuine classes, then raise hard-negative specificity at that recall. `--arch`, `--input-size`, `--epochs`, `--batch-size`, `--amp`, `--target-recall`, `--imbalance-ratio`, `--smart`, `--recall-first`, `--ema`, `--augment`, `--crt-epochs`, `--config`, `--resume`, `--dry-run`, `--out-dir`, and the loss and threshold options of `train.py` |
+| `mic train H5` | Trains ResNet-18/34/50 (or `tiny`, a ResNet-18 at an eighth of the width, for tests) on a dataset file: reach the recall target on the genuine classes, then raise hard-negative specificity at that recall. `--arch`, `--input-size`, `--epochs`, `--batch-size`, `--amp`, `--target-recall`, `--imbalance-ratio`, `--smart`, `--recall-first`, `--ema`, `--augment`, `--crt-epochs`, `--config`, `--resume`, `--dry-run`, `--out-dir`, and the loss and threshold options of `train.py` |
 | `mic search H5` | Trains many runs, each with options drawn from a search space - at random first, then where earlier runs scored well - stops the ones that fall behind, and names the best: `--trials`, `--space`, `--search-seed`, `--startup-trials`, `--no-prune`, `--prune-warmup`, `--prune-startup`, `--keep-checkpoints`, and every option of `mic train` |
 | `mic optimize-h5 IN OUT` | Rewrites a dataset file with contiguous, uncompressed images, carrying everything else in it along: `--resize`, `--compression gzip`, `--gzip-level`, `--drop-removed`, `--sort-split`, `--batch-size`, `--device` |
 
@@ -95,8 +92,8 @@ From an "x64 Native Tools Command Prompt" (or after running `vcvars64.bat`):
 
 ```bat
 set VCPKG_ROOT=C:\vcpkg
-cmake -S cpp --preset windows-release
-cmake --build cpp/build/windows-release
+cmake --preset windows-release
+cmake --build build/windows-release
 ```
 
 The first configure downloads LibTorch and builds HDF5 and the image libraries
@@ -111,10 +108,10 @@ the executable. Run through the launcher the build writes, which puts them on
 `PATH`:
 
 ```bat
-cpp\build\windows-release\mic.cmd info
-cpp\build\windows-release\mic.cmd bench --arch resnet50 --size 224 --batch 64
-cpp\build\windows-release\mic.cmd bench --task prototypes --steps 200
-cpp\build\windows-release\mic.cmd h5info path\to\data.h5
+build\windows-release\mic.cmd info
+build\windows-release\mic.cmd bench --arch resnet50 --size 224 --batch 64
+build\windows-release\mic.cmd bench --task prototypes --steps 200
+build\windows-release\mic.cmd h5info path\to\data.h5
 ```
 
 ## Linux (RHEL 8 and compatible)
@@ -144,9 +141,9 @@ Then:
 export VCPKG_ROOT=~/vcpkg
 source /opt/rh/gcc-toolset-13/enable
 export PATH=/usr/local/cuda/bin:$PATH                   # CUDA build only
-cmake -S cpp --preset linux-release                     # or linux-release-cpu
-cmake --build cpp/build/linux-release
-cpp/build/linux-release/mic info
+cmake --preset linux-release                     # or linux-release-cpu
+cmake --build build/linux-release
+build/linux-release/mic info
 ```
 
 The executable's RPATH points at the cached LibTorch, so it runs straight from
@@ -360,6 +357,7 @@ weights under:
 | resnet18 | `resnet18-f37072fd.pth` (47 MB) | `https://download.pytorch.org/models/resnet18-f37072fd.pth` |
 | resnet34 | `resnet34-b627a593.pth` (87 MB) | `https://download.pytorch.org/models/resnet34-b627a593.pth` |
 | resnet50 | `resnet50-11ad3fa6.pth` (103 MB), or the older `resnet50-0676ba61.pth` | `https://download.pytorch.org/models/resnet50-11ad3fa6.pth` |
+| tiny | none: it exists for the tests, and starts from `--no-pretrained` or a file you name | |
 
 A machine that has run torchvision already holds them:
 `MIC_WEIGHTS_DIR=~/.cache/torch/hub/checkpoints` is enough. When no file is
@@ -632,8 +630,8 @@ first, to the last digit.
 
 ### From Python
 
-The programs in the repository's root that are not the trainer work on a
-`mic train` run as they do on a `train.py` run. Each takes a `.ckpt.h5` file
+The programs in the root of the trainer's repository that are not the trainer
+work on a `mic train` run as they do on a `train.py` run. Each takes a `.ckpt.h5` file
 or a run directory (its newest `best_*` checkpoint); `checkpoints.py` tells
 the two formats apart by the file's first bytes.
 
@@ -674,7 +672,7 @@ end `trials.csv` lists every trial and `best_trial.json` names the best one,
 with the command that repeats it.
 
 `mic` is found through `--mic PATH`, the `MIC_EXE` environment variable, the
-`PATH`, or `cpp/build/<preset>/`.
+`PATH`, or `cpp/build/<preset>/` of the trainer's repository.
 
 ## Searching for options
 
@@ -981,9 +979,9 @@ difference is the memory layout the network runs in (see Evaluating).
 ## Tests
 
 ```sh
-python cpp/tests/make_fixtures.py cpp/build/test-fixtures        # once; needs h5py and numpy
-python cpp/tests/make_model_fixtures.py cpp/build/test-fixtures  # once; needs the trainer's environment
-ctest --test-dir cpp/build/<preset>
+python cpp/tests/make_fixtures.py build/test-fixtures        # once; needs h5py and numpy
+python cpp/tests/make_model_fixtures.py build/test-fixtures  # once; needs the trainer's environment
+ctest --test-dir build/<preset>
 ```
 
 The two scripts are run by a person, once per machine. They write the test
@@ -1031,23 +1029,17 @@ the state dict of a ResNet.
 | `search` | The parts first: the space file (what it may say, read back as written, 32 refusals), draws before any trial has scored (in range, on the steps, the end values as often as the others, evenly in the logarithm, the same for the same seed and trial), draws once trials have scored (on functions with a known best point they gather round it - a number, a logarithmic one, a choice, stepped whole numbers, all four at once - and beat random draws; the best tenth of the trials lead the draw, whatever order they ran in, and never more than 25 of them), the stopping rule case by case. Then the hook a run offers a search, through `train::run` itself: every epoch reported as `metrics.csv` has it, a run stopped where it is told with its files complete and the epochs before it unchanged, no checkpoint to resume from, classifier re-training left out. Then `mic search` in-process on the CPU. A study over a learning rate that learns and one that does not, in an order that forces a stop whichever way they differ: every draw must be the sampler's for the study's own record and every stop the rule's for its own scores, the folders, logs and tables the ones the record names, the weights kept for the best trial alone. A study whose scores are fixed by its options, so that which trials are stopped, and after which epoch, is known beforehand: two of six are, the stopped ones count when the next point is drawn, and `--no-prune`, `--prune-warmup` and `--prune-startup` each change the outcome as they should; a trial of a study carried on is stopped by the scores of the trials before it, read back from the study file. A study run in two goes against the sampler, the command it names for the best trial run and compared, a trial the search was stopped in run again at the point the record holds for it, study files it did not write refused and left alone. What wins between command line, space, config file and defaults; trials that fail, and five in a row; about thirty refusals, none of which leaves a folder; `--dry-run`. `mic_search_test DIR SECTION` runs one section. |
 | `optimize` | The command line in-process: `mic optimize-h5` over every valid dataset file, plain and with `--drop-removed --sort-split`. The output must hold the rows, counts and image checksum numpy computed for the input, read straight from the file, and everything else in the input is walked and looked up in the output. Twenty runs are compared with the files `optimize_h5.py` wrote for the same options, dataset by dataset; resized images within one level, on the CPU and on CUDA. Then gzip, sizes, names outside ASCII, the `.part` file, and about forty refusals, each of which must leave nothing behind. |
 
-The fixture directory is found at `cpp/build/test-fixtures` whichever build
+The fixture directory is found at `build/test-fixtures` whichever build
 directory is used; `-DMIC_TEST_FIXTURES=<dir>` points elsewhere, and
 `-DMIC_BUILD_TESTS=OFF` leaves the tests out.
 
 The test files need not be the ones a result was first seen with: a set
 written afresh, on the CPU, passes the same thirteen tests.
 
-**On GitHub.** `.github/workflows/cpp.yml` does all of the above on hosted
-runners. One job writes the test files with the Python reference; two more -
-AlmaLinux 8 in a container, and Windows - build the CPU presets and run
-`ctest` with no Python installed. It is started by hand (Actions, `cpp`,
-*Run workflow*).
-
 ## A folder that runs on its own
 
 ```sh
-cmake --install cpp/build/<preset> --prefix <folder>
+cmake --install build/<preset> --prefix <folder>
 ```
 
 | | Layout | Size (CUDA build) |
