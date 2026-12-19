@@ -2,22 +2,22 @@
 //
 //   mic_optimize_test DIR
 //
-// DIR holds the files of tests/make_fixtures.py and, under optimize_py/, the
-// rewrites optimize_h5.py made of some of them (tests/make_model_fixtures.py).
+// DIR holds the dataset files mic_make_fixtures wrote, and expected.json:
+// what each valid one holds, worked out by the kit from the arrays it wrote.
 //
 //   every valid file    rewritten with no option: the same rows, classes,
-//                       counts and image checksum as numpy computed for the
-//                       input, now contiguous and read straight from the
+//                       counts and image checksum as the kit computed for
+//                       the input, now contiguous and read straight from the
 //                       file; then purged and grouped by split, against a row
 //                       order worked out here from the input's own columns.
 //                       Everything else in the file is walked and compared:
 //                       per-image datasets of every element type follow the
 //                       rows, the rest is unchanged, attributes arrive, the
 //                       mask table is re-keyed.
-//   optimize_py/        the same options through optimize_h5.py: every
-//                       dataset it wrote is in mic's file with the same type,
-//                       shape and values - images within a rounding bound
-//                       where they were resized - and the same attributes.
+//   the cases           20 sets of options over the files (optimize_cases):
+//                       rows, columns and everything carried as above;
+//                       resized images against the kit's plain-loop resize
+//                       (tests/kit/oracle_resize.h), rounded as the type is.
 //                       With CUDA the resizes run there too.
 //   options, refusals   gzip, sizes, the temporary file, what is left behind
 //                       by a run that is refused.
@@ -29,6 +29,7 @@
 #include "data/rewrite.h"
 #include "data/snippet_file.h"
 #include "h5/h5.h"
+#include "kit/oracle_resize.h"
 #include "util/path.h"
 
 #include <nlohmann/json.hpp>
@@ -562,7 +563,7 @@ void check_valid_file(const Paths& paths, const std::string& name, const Json& f
       check(out.storage.direct && out.storage.layout == "contiguous" && out.warning.empty(),
             std::format("{}: storage is '{}'", label, out.storage.layout));
       check(std::format("{:#018x}", out.checksum) == facts.at("checksum").get<std::string>(),
-            std::format("{}: checksum {:#018x}, numpy has {} for the input", label, out.checksum,
+            std::format("{}: checksum {:#018x}, the kit has {} for the input", label, out.checksum,
                         facts.at("checksum").get<std::string>()));
       bool counts = true;
       for (std::size_t split = 0; split < 3; ++split) {
@@ -571,7 +572,7 @@ void check_valid_file(const Paths& paths, const std::string& name, const Json& f
                  out.counts[split].hard_negative == want.at(1).get<std::int64_t>() &&
                  out.counts[split].removed == want.at(2).get<std::int64_t>();
       }
-      check(counts, label + ": the split counts numpy has for the input");
+      check(counts, label + ": the split counts the kit has for the input");
       check(out.rows == facts.at("rows").get<std::int64_t>() &&
                 out.image.height == facts.at("height").get<std::int64_t>() &&
                 out.image.width == facts.at("width").get<std::int64_t>() &&
@@ -621,148 +622,149 @@ void check_valid_file(const Paths& paths, const std::string& name, const Json& f
   }
 }
 
-// ---- against optimize_h5.py ----------------------------------------------------------
+// ---- the cases: options over the dataset files -------------------------------------
 
-struct Bound {
-  double uint8 = 0.0;
-  double uint16 = 0.0;
-  double float16 = 0.0;
-  double float32 = 0.0;
-  [[nodiscard]] double of(data::PixelType type) const {
-    switch (type) {
-      case data::PixelType::uint8:
-        return uint8;
-      case data::PixelType::uint16:
-        return uint16;
-      case data::PixelType::float16:
-        return float16;
-      case data::PixelType::float32:
-        return float32;
-    }
-    return 0.0;
-  }
+struct OptimizeCase {
+  const char* name;
+  const char* input;
+  Options options;
+  std::vector<std::string> more;  // beyond what `options` says
 };
 
-// Differences from Python's resized images, per pixel type and device, for
-// the summary: the largest, and the largest shift of a file's mean.
-struct Seen {
-  double largest = 0.0;
-  double mean_shift = 0.0;
-};
-std::map<std::string, Seen> seen;
+const std::vector<OptimizeCase>& optimize_cases() {
+  static const std::vector<OptimizeCase> cases = {
+      {"extras_plain", "u8_extras.h5", {}, {}},
+      {"extras_drop_sort", "u8_extras.h5", {true, true, false, 0}, {}},
+      {"extras_sort", "u8_extras.h5", {false, true, false, 0}, {}},
+      {"extras_resize_6", "u8_extras.h5", {false, false, false, 6}, {}},
+      {"extras_resize_20_drop", "u8_extras.h5", {true, false, false, 20}, {}},
+      {"extras_gzip", "u8_extras.h5", {true, false, true, 0}, {}},
+      {"rgb_drop", "u8_rgb.h5", {true, false, false, 0}, {}},
+      {"rgb_resize_20", "u8_rgb.h5", {false, false, false, 20}, {}},
+      {"gray_resize_5", "u8_gray.h5", {false, false, false, 5}, {}},
+      {"u16_resize_7", "u16_2band.h5", {false, false, false, 7}, {}},
+      {"u16_resize_24", "u16_2band.h5", {false, false, false, 24}, {}},
+      {"f16_resize_6", "f16_rgb.h5", {false, false, false, 6}, {}},
+      {"f16_resize_16", "f16_rgb.h5", {false, false, false, 16}, {}},
+      {"f32_resize_5", "f32_4band.h5", {false, false, false, 5}, {}},
+      {"f32_resize_17_sort", "f32_4band.h5", {false, true, false, 17}, {}},
+      {"gzip_9_sort", "u8_rgb_gzip.h5", {false, true, true, 0}, {"--gzip-level", "9"}},
+      {"big_endian_sort", "u16_big_endian.h5", {false, true, false, 0}, {}},
+      {"chunked_16_sort", "u16_gzip_shuffle_16.h5", {false, true, false, 0}, {"--batch-size", "10"}},
+      {"lzf_32_sort", "u8_lzf_32.h5", {false, true, false, 0}, {"--batch-size", "7"}},
+      {"lzf_shuffle_resize_9", "u16_lzf_shuffle.h5", {false, false, false, 9}, {}},
+  };
+  return cases;
+}
 
-void check_against_python(const Paths& paths, const Json& test_case, const std::string& device) {
-  const std::string name = test_case.at("name").get<std::string>();
-  const std::string in_path =
-      to_utf8(paths.fixtures / mic::util::to_path(test_case.at("input").get<std::string>()));
-  const std::string reference_path =
-      to_utf8(paths.fixtures / mic::util::to_path(test_case.at("reference").get<std::string>()));
-  const auto options = test_case.at("options").get<std::vector<std::string>>();
-  const bool resizing = std::find(options.begin(), options.end(), "--resize") != options.end();
-  const std::string label = std::format("{} [{}] vs optimize_h5.py", name, device);
-  const fs::path out_path = paths.out / std::format("py_{}_{}.h5", name, device);
-  if (!optimize(label, in_path, out_path, with(options, {"--device", device}))) {
+// The spacing of float16 values around v: 2^-10 of the power of two below
+// |v|, and 2^-24 among the subnormals.
+double half_spacing(double v) {
+  const double magnitude = std::abs(v);
+  if (magnitude < std::ldexp(1.0, -14)) {
+    return std::ldexp(1.0, -24);
+  }
+  return std::ldexp(1.0, static_cast<int>(std::floor(std::log2(magnitude))) - 10);
+}
+
+// How far a resized pixel is from the exact resize (tests/kit/oracle_resize.h
+// in double precision), for the summary: the largest, per pixel type and device.
+std::map<std::string, double> seen;
+
+// mic resizes in float32 - PyTorch's antialiased bilinear resize on its
+// device - then rounds integers to the nearest level (ties to even) within
+// the type's range and float16 to the nearest half. So a resized pixel is
+// the exact resize rounded the same way, give or take the float32 error:
+// where the exact value lies that close to a rounding boundary, either side
+// is right. On the CPU the float32 result is within about 1e-6 of the exact
+// one, relative; CUDA works out the filter's weights its own way, ten times
+// further off.
+void check_resized(const std::string& label, const Loaded& in, const Loaded& out,
+                   const std::vector<std::int64_t>& order, std::int64_t size,
+                   const std::string& device) {
+  check(out.image.height == size && out.image.width == size &&
+            out.image.channels == in.image.channels && out.image.type == in.image.type,
+        std::format("{}: {}x{}x{} {}, expected {}x{}x{}", label, out.image.height,
+                    out.image.width, out.image.channels, data::pixel_type_name(out.image.type),
+                    size, size, in.image.channels));
+  if (out.image.height != size || out.image.width != size || out.rows != std::ssize(order)) {
     return;
   }
+  const std::int64_t height = in.image.height;
+  const std::int64_t width = in.image.width;
+  const std::int64_t channels = in.image.channels;
+  const std::size_t in_values = static_cast<std::size_t>(height * width * channels);
+  const std::size_t out_values = static_cast<std::size_t>(size * size * channels);
+  // float32's error in the resize, relative to the largest value it weighs
+  // (the bounds of the preprocessing cases in engine_test.cpp, which measure
+  // the same resize)
+  const double relative = device == "cpu" ? 2e-6 : 2e-5;
+  const data::PixelType type = in.image.type;
+  const double top = type == data::PixelType::uint8 ? 255.0 : 65535.0;
+  double worst = 0.0;
+  std::size_t wrong = 0;
+  std::string first_wrong;
+  for (std::size_t i = 0; i < order.size(); ++i) {
+    std::vector<double> image(in_values);
+    for (std::size_t k = 0; k < in_values; ++k) {
+      image[k] = pixel(in, static_cast<std::size_t>(order[i]) * in_values + k);
+    }
+    const std::vector<double> exact =
+        mic::kit::resize_images(image, 1, height, width, channels, size, size);
+    double largest = 1.0;
+    for (const double value : image) {
+      largest = std::max(largest, std::abs(value));
+    }
+    const double slack = relative * largest;
+    for (std::size_t k = 0; k < out_values; ++k) {
+      const double want = exact[k];
+      const double got = pixel(out, i * out_values + k);
+      bool right = false;
+      if (type == data::PixelType::float32) {
+        right = std::abs(got - want) <= slack;
+      } else if (type == data::PixelType::float16) {
+        // the nearest half, or its neighbour when the exact value is that
+        // close to halfway between them
+        right = std::abs(got - want) <= 0.5 * half_spacing(want) + slack;
+      } else {
+        const double clamped = std::clamp(want, 0.0, top);
+        right = std::abs(got - clamped) <= 0.5 + slack && got == std::round(got);
+      }
+      worst = std::max(worst, std::abs(got - want));
+      if (!right && wrong++ == 0) {
+        first_wrong = std::format("image {} value {}: {} where the exact resize is {:.9g}", i, k,
+                                  got, want);
+      }
+    }
+  }
+  const std::string key = std::format("{} on {}", data::pixel_type_name(type), device);
+  seen[key] = std::max(seen[key], worst);
+  check(wrong == 0, std::format("{}: {} resized values are not the exact resize rounded as the "
+                                "type is ({})",
+                                label, wrong, first_wrong));
+}
 
-  const Loaded want = load(reference_path);
-  const Loaded got = load(to_utf8(out_path));
-  const bool shaped = got.rows == want.rows && same_format(got.image, want.image);
-  check(shaped, std::format("{}: {} images of {}x{}x{}, expected {} of {}x{}x{}", label, got.rows,
-                            got.image.height, got.image.width, got.image.channels, want.rows,
-                            want.image.height, want.image.width, want.image.channels));
-  if (!shaped) {
+void check_case(const Paths& paths, const OptimizeCase& test_case, const std::string& device) {
+  const std::string in_path = to_utf8(paths.fixtures / test_case.input);
+  const Options& options = test_case.options;
+  const std::string label =
+      std::format("{} ({}) [{}]", test_case.name, join(flags(options), " "), device);
+  const fs::path out_path = paths.out / std::format("{}_{}.h5", test_case.name, device);
+  if (!optimize(label, in_path, out_path,
+                with(with(flags(options), test_case.more), {"--device", device}))) {
     return;
   }
-  check(got.classes == want.classes && got.labels == want.labels && got.split == want.split &&
-            got.genuine == want.genuine && got.removed == want.removed &&
-            got.has_confidence == want.has_confidence && got.confidence == want.confidence,
-        label + ": the columns");
-  if (!resizing) {
-    check(got.pixels == want.pixels, label + ": the images, bit for bit");
-  } else {
-    // Python resizes uint8 with integer arithmetic and everything else in
-    // float32 on the CPU; mic resizes in float32 on its device and rounds.
-    const Bound bound = device == "cpu" ? Bound{1.0, 1.0, 1e-3, 2e-6}
-                                        : Bound{1.0, 2.0, 1e-3, 2e-5};
-    const std::size_t values = got.pixels.size() / data::pixel_bytes(got.image.type);
-    double worst = 0.0;
-    double sum = 0.0;
-    for (std::size_t i = 0; i < values; ++i) {
-      const double difference = pixel(got, i) - pixel(want, i);
-      worst = std::max(worst, std::abs(difference));
-      sum += difference;
-    }
-    // Single pixels may round the other way; the images as a whole may not
-    // drift. Rounding down instead of to the nearest level, which stays
-    // within one level everywhere, moves the mean by half a level. (Python's
-    // fixed-point uint8 resize sits a tenth of a level from the float result
-    // on average when it enlarges, hence the wider bound there.)
-    const double mean_shift = std::abs(sum / static_cast<double>(values));
-    const double mean_bound =
-        got.image.type == data::PixelType::uint8 ? 0.25 : 0.1 * bound.of(got.image.type);
-    const std::string key =
-        std::format("{} on {}", data::pixel_type_name(got.image.type), device);
-    seen[key].largest = std::max(seen[key].largest, worst);
-    seen[key].mean_shift = std::max(seen[key].mean_shift, mean_shift);
-    check(worst <= bound.of(got.image.type),
-          std::format("{}: a pixel differs by {:.3g}, bound {:.3g}", label, worst,
-                      bound.of(got.image.type)));
-    check(mean_shift <= mean_bound,
-          std::format("{}: the mean pixel is off by {:.3g}, bound {:.3g}", label, mean_shift,
-                      mean_bound));
+  const Loaded in = load(in_path);
+  const Loaded out = load(to_utf8(out_path));
+  const std::vector<std::int64_t> order =
+      expected_order(in, options.drop_removed, options.sort_split);
+  check_rows(label, in, out, order, options.drop_removed, options.resize == 0);
+  if (options.resize > 0) {
+    check_resized(label, in, out, order, options.resize, device);
   }
-
-  // Every dataset Python wrote, with the same type, shape, values and layout.
-  const h5::File in_file = h5::open_file(in_path);
-  const h5::File want_file = h5::open_file(reference_path);
-  const h5::File got_file = h5::open_file(to_utf8(out_path));
-  const auto rows_in = static_cast<std::int64_t>(
-      h5::describe(h5::open_dataset(in_file.get(), "images")).shape[0]);
-  const std::vector<std::string> reference_names = h5::link_names(want_file.get());
-  for (const std::string& dataset : reference_names) {
-    const std::string item = label + " '" + dataset + "'";
-    if (!h5::is_dataset(got_file.get(), dataset)) {
-      check(false, item + " is missing");
-      continue;
-    }
-    const h5::Dataset a = h5::open_dataset(want_file.get(), dataset);
-    const h5::Dataset b = h5::open_dataset(got_file.get(), dataset);
-    check(h5::layout_text(h5::describe(a)) == h5::layout_text(h5::describe(b)),
-          std::format("{} is stored as {}, Python's as {}", item,
-                      h5::layout_text(h5::describe(b)), h5::layout_text(h5::describe(a))));
-    if (dataset == "images") {
-      continue;  // compared above, through the reader
-    }
-    const Content x = dataset_content(a);
-    const Content y = dataset_content(b);
-    check(same(x, y), std::format("{} ({} {}) is what Python wrote ({} {})", item, y.dtype,
-                                  h5::shape_text(y.shape), x.dtype, h5::shape_text(x.shape)));
-  }
-  // What mic has and Python does not: the things not aligned to the rows,
-  // which Python leaves behind and mic copies.
-  for (const std::string& extra : h5::link_names(got_file.get())) {
-    if (std::find(reference_names.begin(), reference_names.end(), extra) !=
-        reference_names.end()) {
-      continue;
-    }
-    bool aligned = false;
-    if (h5::is_dataset(in_file.get(), extra)) {
-      const h5::DatasetInfo info = h5::describe(h5::open_dataset(in_file.get(), extra));
-      aligned = !info.shape.empty() && static_cast<std::int64_t>(info.shape[0]) == rows_in;
-    }
-    check(h5::link_exists(in_file.get(), extra) && !aligned,
-          std::format("{}: '{}' is in mic's file and not in Python's", label, extra));
-  }
-  const std::vector<std::string> attributes = h5::attribute_names(want_file.get());
-  check(h5::attribute_names(got_file.get()) == attributes, label + ": the file's attributes");
-  if (h5::attribute_names(got_file.get()) == attributes) {
-    for (const std::string& attribute : attributes) {
-      check(same(attribute_content(want_file.get(), attribute),
-                 attribute_content(got_file.get(), attribute)),
-            std::format("{}: attribute '{}' is what Python wrote", label, attribute));
-    }
-  }
+  check_carried(label, in_path, to_utf8(out_path), order, options);
+  check(out.storage.compressed == options.gzip && (options.gzip || out.storage.direct),
+        std::format("{}: storage is '{}'", label, out.storage.layout));
 }
 
 // ---- options ---------------------------------------------------------------------------
@@ -837,10 +839,13 @@ void check_options(const Paths& paths, bool cuda) {
     }
   }
   {  // A size the images already have: nothing is resized.
-    const std::string square = to_utf8(fixtures / "optimize_py" / "rgb_resize_20.h5");
+    const fs::path square_path = paths.out / "square_20.h5";
+    const std::string square = to_utf8(square_path);
     const fs::path out_path = paths.out / "already_20.h5";
     Run done;
-    if (optimize("--resize to the stored size", square, out_path, {"--resize", "20"}, &done)) {
+    if (optimize("20x20 images", to_utf8(fixtures / "u8_rgb.h5"), square_path,
+                 {"--resize", "20"}) &&
+        optimize("--resize to the stored size", square, out_path, {"--resize", "20"}, &done)) {
       check(contains(done.out, "the images are already 20x20: nothing to resize"),
             "--resize to the stored size: says so");
       check(load(to_utf8(out_path)).pixels == load(square).pixels,
@@ -1104,7 +1109,6 @@ void check_refusals(const Paths& paths, const Json& expected) {
 
 int run(const fs::path& fixtures) {
   const Json expected = Json::parse(read_text(fixtures / "expected.json"));
-  const Json cases = Json::parse(read_text(fixtures / "optimize_cases.json"));
   const Paths paths{fixtures, fixtures / "optimize_out"};
   std::error_code ignored;
   fs::remove_all(paths.out, ignored);
@@ -1122,12 +1126,10 @@ int run(const fs::path& fixtures) {
   for (const auto& [name, facts] : expected.at("valid").items()) {
     guarded(name, [&] { check_valid_file(paths, name, facts); });
   }
-  for (const Json& test_case : cases) {
-    const auto name = test_case.at("name").get<std::string>();
-    guarded(name, [&] { check_against_python(paths, test_case, "cpu"); });
-    const auto options = test_case.at("options").get<std::vector<std::string>>();
-    if (cuda && std::find(options.begin(), options.end(), "--resize") != options.end()) {
-      guarded(name, [&] { check_against_python(paths, test_case, "cuda"); });
+  for (const OptimizeCase& test_case : optimize_cases()) {
+    guarded(test_case.name, [&] { check_case(paths, test_case, "cpu"); });
+    if (cuda && test_case.options.resize > 0) {
+      guarded(test_case.name, [&] { check_case(paths, test_case, "cuda"); });
     }
   }
   guarded("options", [&] { check_options(paths, cuda); });
@@ -1136,14 +1138,12 @@ int run(const fs::path& fixtures) {
   for (const std::string& problem : problems) {
     std::cout << "FAIL " << problem << '\n';
   }
-  for (const auto& [key, value] : seen) {
-    std::cout << std::format("resized against optimize_h5.py, {}: largest difference {:.3g}, "
-                             "mean off by at most {:.3g}\n",
-                             key, value.largest, value.mean_shift);
+  for (const auto& [key, largest] : seen) {
+    std::cout << std::format("resized, {}: at most {:.3g} from the exact resize\n", key, largest);
   }
-  std::cout << std::format("{} checks over {} valid files and {} cases of optimize_h5.py{}, "
+  std::cout << std::format("{} checks over {} valid files and {} cases of options{}, "
                            "{} failed\n",
-                           checks, expected.at("valid").size(), cases.size(),
+                           checks, expected.at("valid").size(), optimize_cases().size(),
                            cuda ? " (resizes on the CPU and on CUDA)" : "", problems.size());
   return problems.empty() ? 0 : 1;
 }

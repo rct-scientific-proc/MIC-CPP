@@ -288,10 +288,10 @@ if(MIC_BUILD_TESTS)
   add_test(NAME evaluate COMMAND mic_cli_test evaluate "${MIC_TEST_FIXTURES}")
   add_test(NAME infer COMMAND mic_cli_test infer "${MIC_TEST_FIXTURES}")
 
-  # mic optimize-h5 end to end, against the files' own contents and against
-  # what optimize_h5.py wrote for the same options.
+  # mic optimize-h5 end to end, against the files' own contents and the kit's
+  # plain-loop resize.
   add_executable(mic_optimize_test tests/optimize_test.cpp)
-  target_link_libraries(mic_optimize_test PRIVATE mic_cli mic_data mic_h5
+  target_link_libraries(mic_optimize_test PRIVATE mic_cli mic_data mic_h5 mic_kit
                                                   nlohmann_json::nlohmann_json mic_warnings)
   add_test(NAME optimize COMMAND mic_optimize_test "${MIC_TEST_FIXTURES}")
 
