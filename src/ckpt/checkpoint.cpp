@@ -21,6 +21,19 @@
 #include <thread>
 #include <utility>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
 namespace mic::ckpt {
 
 namespace {
@@ -82,6 +95,41 @@ void probe(const fs::path& path, std::ios::openmode mode, const char* verb) {
     throw std::system_error(code, std::generic_category(),
                             std::format("cannot {} '{}'", verb, util::to_utf8(path)));
   }
+}
+
+// Asks the system to put a file that was just written on the disk itself.
+// Best effort: where it cannot be done the file is as safe as it was before.
+void flush_to_disk(const fs::path& path) noexcept {
+#ifdef _WIN32
+  const HANDLE handle = CreateFileW(path.c_str(), GENERIC_WRITE,
+                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (handle != INVALID_HANDLE_VALUE) {
+    FlushFileBuffers(handle);
+    CloseHandle(handle);
+  }
+#else
+  const int descriptor = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (descriptor >= 0) {
+    ::fsync(descriptor);
+    ::close(descriptor);
+  }
+#endif
+}
+
+// The same for a folder's list of names, after a rename in it. Windows keeps
+// that list safe by itself.
+void flush_folder(const fs::path& folder) noexcept {
+#ifndef _WIN32
+  const fs::path where = folder.empty() ? fs::path(".") : folder;
+  const int descriptor = ::open(where.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (descriptor >= 0) {
+    ::fsync(descriptor);
+    ::close(descriptor);
+  }
+#else
+  (void)folder;
+#endif
 }
 
 bool ends_with(std::string_view text, std::string_view suffix) {
@@ -480,7 +528,8 @@ Checkpoint read_file(const std::string& path, bool with_arrays, bool with_traini
   if (checkpoint.has_training) {
     const h5::Group group = h5::open_group(file.get(), "training");
     for (const std::string& name : h5::link_names(group.get())) {
-      checkpoint.resumable = checkpoint.resumable || name.starts_with("optimizer.");
+      checkpoint.resumable = checkpoint.resumable || name.starts_with("optimizer.") ||
+                             name == kResumeMarker;
     }
   }
   if (with_training && checkpoint.has_training) {
@@ -625,14 +674,28 @@ void save(const Checkpoint& checkpoint, const std::string& path) {
   temporary += ".tmp";
   const std::string temporary_text = util::to_utf8(temporary);
 
-  retry_io(
-      [&] {
-        probe(temporary, std::ios::out | std::ios::trunc, "create");
-        write_file(checkpoint, temporary_text);
-      },
-      "write " + util::to_utf8(temporary.filename()));
+  try {
+    retry_io(
+        [&] {
+          probe(temporary, std::ios::out | std::ios::trunc, "create");
+          write_file(checkpoint, temporary_text);
+        },
+        "write " + util::to_utf8(temporary.filename()));
+  } catch (...) {
+    // Half a file is of no use to anyone: it does not stay behind.
+    std::error_code ignored;
+    fs::remove(temporary, ignored);
+    throw;
+  }
+  // On the disk before it takes the place of the file that was there - and
+  // before the caller deletes the checkpoint before that one. A rename is
+  // safe against a crash only for data that has left the system's cache;
+  // without this, power lost just after a save can leave a run with no
+  // checkpoint it can read.
+  flush_to_disk(temporary);
   retry_io([&] { fs::rename(temporary, target); },
            "replace " + util::to_utf8(target.filename()));
+  flush_folder(target.parent_path());
 }
 
 std::string checkpoint_name(std::string_view role, int epoch, double recall,
@@ -663,8 +726,13 @@ void prune_role(const std::string& directory, std::string_view role, const std::
   const fs::path kept = util::to_path(keep);
   std::vector<fs::path> doomed;
   for (const fs::path& path : role_files(folder, role, kCheckpointSuffix)) {
+    // The one to keep is told by its name first: asking the file system
+    // whether two paths are one file can fail (a busy share), and a failure
+    // must not read as "another file".
     std::error_code error;
-    if (!fs::equivalent(path, kept, error)) {
+    const bool same = path.filename() == kept.filename() ||
+                      (fs::equivalent(path, kept, error) && !error);
+    if (!same) {
       doomed.push_back(path);
     }
   }

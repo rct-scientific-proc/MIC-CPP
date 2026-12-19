@@ -14,6 +14,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -254,6 +255,45 @@ void write_file(const fs::path& path, const std::string& text) {
   if (!out) {
     throw std::runtime_error(std::format("cannot write {}", util::to_utf8(path)));
   }
+}
+
+// Takes the lines of the epochs from `epoch` on out of a log whose first field
+// is the epoch, and says how many went. The file is rewritten beside itself
+// and renamed, and left alone when there is nothing to take out.
+std::size_t drop_epochs_from(const fs::path& path, int epoch) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in) {
+    return 0;
+  }
+  std::string kept;
+  std::size_t dropped = 0;
+  std::string line;
+  for (bool header = true; std::getline(in, line); header = false) {
+    int value = 0;
+    const char* const begin = line.data();
+    const char* const end = begin + line.size();
+    const auto [stop, error] = std::from_chars(begin, end, value);
+    if (!header && error == std::errc() && stop != end && *stop == ',' && value >= epoch) {
+      ++dropped;
+    } else {
+      kept += line;
+      kept += '\n';
+    }
+  }
+  in.close();
+  if (dropped > 0) {
+    fs::path part = path;
+    part += ".part";
+    write_file(part, kept);
+    std::error_code error;
+    fs::rename(part, path, error);
+    if (error) {
+      // Windows will not rename onto a file that is there.
+      fs::remove(path);
+      fs::rename(part, path);
+    }
+  }
+  return dropped;
 }
 
 // A CSV file that is added to: the header goes in when the file is new.
@@ -920,10 +960,31 @@ RunResult run(const Options& o, const std::string& config_json, std::ostream& lo
     // The saved ranking describes the best checkpoint of the directory it was
     // written in. Resuming into a fresh directory there is no such file, so
     // the run tracks its own best from scratch - or it might never write one.
-    if (ckpt::find_checkpoint(out_text, "best")) {
-      best_key = read_best_key(extra);
-      if (best_key) {
-        epochs_since_best = std::max(0, extra.value("epochs_since_best", 0));
+    // Nor is a file written at a later epoch than the checkpoint's the one
+    // the checkpoint describes: the run went on past the checkpoint before it
+    // stopped (--save-every above 1, or it was killed between two files of
+    // one epoch), and what the record ranks has been written over.
+    const auto ahead = [&](const fs::path& path) -> std::optional<int> {
+      try {
+        const int epoch = ckpt::load(util::to_utf8(path), false).meta.epoch;
+        return epoch > meta.epoch ? std::optional<int>(epoch) : std::nullopt;
+      } catch (const std::exception&) {
+        return std::nullopt;
+      }
+    };
+    std::string behind;
+    const auto note_ahead = [&](const fs::path& path, int epoch, std::string_view consequence) {
+      behind += std::format("  {} is of epoch {}, after the checkpoint: {}\n",
+                            util::to_utf8(path.filename()), epoch, consequence);
+    };
+    if (const auto best_path = ckpt::find_checkpoint(out_text, "best")) {
+      if (const auto epoch = ahead(util::to_path(*best_path))) {
+        note_ahead(util::to_path(*best_path), *epoch, "the run's best starts over");
+      } else {
+        best_key = read_best_key(extra);
+        if (best_key) {
+          epochs_since_best = std::max(0, extra.value("epochs_since_best", 0));
+        }
       }
     }
     // A checkpoint of a run without the controller has no record of one: the
@@ -939,9 +1000,15 @@ RunResult run(const Options& o, const std::string& config_json, std::ostream& lo
       std::error_code error;
       if (!fs::is_regular_file(milestone_path, error)) {
         controller->forget_milestone();
+      } else if (const auto epoch = ahead(milestone_path)) {
+        controller->forget_milestone();
+        note_ahead(milestone_path, *epoch, "there is no milestone until a cycle makes one");
       }
       if (!fs::is_regular_file(cycle_best_path, error)) {
         controller->forget_cycle_best();
+      } else if (const auto epoch = ahead(cycle_best_path)) {
+        controller->forget_cycle_best();
+        note_ahead(cycle_best_path, *epoch, "the cycle's best starts over");
       }
       const std::vector<std::string> names = controller->snapshots();
       for (const std::string& name : names) {
@@ -952,7 +1019,7 @@ RunResult run(const Options& o, const std::string& config_json, std::ostream& lo
         }
       }
     }
-    log << std::format("resumed from {} at epoch {}\n", *resume_path, start_epoch);
+    log << std::format("resumed from {} at epoch {}\n", *resume_path, start_epoch) << behind;
   }
 
   {
@@ -985,6 +1052,18 @@ RunResult run(const Options& o, const std::string& config_json, std::ostream& lo
   // The summary of the run before, if any, is not this run's: it comes back
   // when this one ends.
   remove_quietly(out_dir / kResultFile);
+  if (resume_path && (start_epoch < epochs || o.crt_epochs > crt_done)) {
+    // A checkpoint older than the logs: the epochs after it are run again,
+    // and each epoch has one line.
+    const std::size_t dropped = drop_epochs_from(out_dir / "metrics.csv", start_epoch);
+    (void)drop_epochs_from(out_dir / "class_thresholds.csv", start_epoch);
+    if (dropped > 0) {
+      log << std::format(
+          "  metrics.csv went on past the checkpoint: its {} line(s) from epoch {} on are "
+          "dropped, those epochs are run again\n",
+          dropped, start_epoch);
+    }
+  }
   CsvLog metrics_csv(out_dir / "metrics.csv",
                      "epoch,train_loss,threshold,threshold_mode,thr_min,thr_max,target_met,"
                      "recall,recall_agg,specificity,max_recall,auroc,hn_alpha,imbalance_ratio,"
@@ -1072,8 +1151,17 @@ RunResult run(const Options& o, const std::string& config_json, std::ostream& lo
       }
     }
     if (keep == Keep::everything) {
+      bool optimizer_state = false;
       for (ckpt::Array& array : trainer.training_state()) {
+        optimizer_state = optimizer_state || array.name.starts_with("optimizer.");
         checkpoint.training.push_back(std::move(array));
+      }
+      if (!optimizer_state) {
+        // SGD without momentum has nothing to save, and a file without an
+        // optimizer's tensors reads as a checkpoint for use.
+        const std::uint8_t yes = 1;
+        checkpoint.training.push_back(
+            flag_array(std::string(ckpt::kResumeMarker), std::span<const std::uint8_t>(&yes, 1)));
       }
       if (miner) {
         checkpoint.training.push_back(float_array(kMinerScores, miner->scores()));

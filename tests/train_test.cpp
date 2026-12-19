@@ -887,7 +887,10 @@ void check_controller() {
               c.stable_pressure() == 1.0,
           "controller: at full pressure there is nothing left to raise");
     check(c.cycles_since_best() == 0, "controller: a cycle with a new best epoch resets patience");
-    (void)feed.cycle(below, below);
+    end = feed.cycle(below, below);
+    check(end.event == CycleEvent::rewind && end.reload_milestone() && c.pressure() == 1.0 &&
+              c.stable_pressure() == 1.0 && c.step() == 0.25,
+          "controller: a failure at full pressure is taken back to full pressure, not past it");
     (void)feed.cycle(below, below);
     check(c.cycles_since_best() == 2 && c.rewinds() == 2 && c.at_ceiling(),
           "controller: two cycles without a new best count two");
@@ -1284,7 +1287,8 @@ void check_options() {
     const Json json = Json::parse(dumped);
     check(!json.contains("config") && json.at("h5") == "data.h5" && json.at("epochs") == 7 &&
               json.at("patience") == 10 && json.at("imbalance_ratio") == "inf" &&
-              json.at("weights").is_null() && json.at("resume").is_null() &&
+              json.at("weights").is_null() && !json.contains("resume") &&
+              !json.contains("dry_run") && !json.contains("_derived") &&
               json.at("display_channel").is_null() && json.at("class_alpha_auto") == 0.999 &&
               json.at("no_mining") == false && json.at("lr_min") == 0.001 / 25.0,
           "config: the written file has every option, resolved, and null for what is unset");
@@ -1293,6 +1297,79 @@ void check_options() {
     train::resolve(again);
     check(notes.empty() && train::dump_config(train::option_specs(again)) == dumped,
           "config: reading the written file gives the same options");
+  }
+
+  {  // What a run worked out for itself - from its level, or from another
+     // option - is said in its file, and worked out again by the run that
+     // reads the file: the file with another level gives that level's run.
+    const auto keys_of = [](const std::vector<train::OptionSpec>& specs,
+                            const std::vector<bool>& given) {
+      std::vector<std::string> keys;
+      for (std::size_t i = 0; i < specs.size(); ++i) {
+        if (given[i]) {
+          keys.push_back(specs[i].key());
+        }
+      }
+      return keys;
+    };
+    // A run as the command line and a file of its own gave it; `set` names
+    // what the command line set, after the options were assigned.
+    const auto run_of = [&](train::Options& o, const std::string& text,
+                            const std::vector<std::string>& set) {
+      const std::vector<train::OptionSpec> specs = train::option_specs(o);
+      std::vector<bool> given;
+      for (const train::OptionSpec& spec : specs) {
+        given.push_back(std::find(set.begin(), set.end(), spec.name) != set.end());
+      }
+      (void)train::apply_config(specs, given, text);
+      const std::vector<std::string> derived = train::resolve(o, keys_of(specs, given));
+      return train::dump_config(specs, derived);
+    };
+    train::Options first;
+    first.resume = "runs/earlier";
+    const std::string written = run_of(
+        first, R"({"h5": "data.h5", "smart": 3, "recall_first": 2, "lr": 0.001, "epochs": 7,
+                   "hn_alpha": 0.2})",
+        {"resume"});
+    const Json json = Json::parse(written);
+    const Json derived = json.value("_derived", Json::object());
+    std::set<std::string> listed;
+    for (const auto& [key, value] : derived.items()) {
+      listed.insert(key);
+    }
+    check(listed == (std::set<std::string>{"hn_alpha_end", "imbalance_ratio_start", "rescue",
+                                           "patience", "lr_min", "lr_cycle_epochs",
+                                           "pressure_step", "max_rewinds", "keep_top_k",
+                                           "rescue_ema"}) &&
+              derived.at("lr_cycle_epochs") == json.at("lr_cycle_epochs") &&
+              json.at("lr_cycle_epochs") == 10 && json.at("patience") == 5 &&
+              json.at("epochs") == 7 && json.at("hn_alpha") == 0.2,
+          "config: the written file lists what the run worked out, with its values, and not "
+          "what it was given (" + derived.dump() + ")");
+    check(!json.contains("resume"),
+          "config: the checkpoint a run carried on from is not an option of the run");
+
+    train::Options same;
+    check(run_of(same, written, {}) == written,
+          "config: the file read back as it is gives the same options, worked out the same");
+
+    train::Options higher;
+    higher.smart = 5;
+    higher.lr = 0.01;
+    (void)run_of(higher, written, {"smart", "lr"});
+    check(higher.lr_cycle_epochs == 20 && higher.patience == 12 && higher.max_rewinds == 6 &&
+              higher.keep_top_k == 8 && about(*higher.pressure_step, 0.10, 1e-12) &&
+              about(*higher.lr_min, 0.01 / 100.0, 1e-15) && higher.epochs == 7 &&
+              higher.hn_alpha == 0.2 && higher.recall_first == 2,
+          "config: with another --smart level and rate, the file's worked-out values give way "
+          "to that level's; what the file's run was given stays");
+
+    Json edited = json;
+    edited["patience"] = 99;
+    train::Options by_hand;
+    (void)run_of(by_hand, edited.dump(), {});
+    check(by_hand.patience == 99 && by_hand.lr_cycle_epochs == 10,
+          "config: a worked-out value changed in the file by hand is the person's, and kept");
   }
 
   {
@@ -2334,6 +2411,57 @@ void check_mined_and_resumed(const Paths& paths) {
           resumed_label + ": and the best checkpoint's weights (" + where + ")");
   }
 
+  check(!halves.config.contains("resume") && halves.config.at("epochs") == 6,
+        resumed_label + ": config.json has the run's options, not where it carried on from");
+
+  // A checkpoint older than the logs - the run went on after it was written
+  // (--save-every above 1, or it was killed between an epoch's lines and its
+  // checkpoint). The epochs after it are run again, and each has one line.
+  {
+    const std::string behind_label = "resumed behind the logs";
+    const fs::path behind_dir = paths.dir("mined_behind");
+    const fs::path kept_dir = paths.dir("mined_behind_kept");
+    (void)train_run(behind_label + ", first part", arguments(behind_dir, 3));
+    const std::vector<std::string> early = role_files(behind_dir, "last");
+    if (early.size() != 1) {
+      check(false, behind_label + ": the first part leaves one last checkpoint");
+    } else {
+      fs::create_directories(kept_dir);
+      fs::copy_file(behind_dir / mic::util::to_path(early.front()),
+                    kept_dir / mic::util::to_path(early.front()));
+      (void)train_run(behind_label + ", second part",
+                      with(arguments(behind_dir, 6), {"--resume", to_utf8(behind_dir)}));
+      const Run again = train_run(
+          behind_label,
+          with(arguments(behind_dir, 6),
+               {"--resume", to_utf8(kept_dir / mic::util::to_path(early.front()))}));
+      check(contains(again.out, " at epoch 3\n") && epoch_lines(again.out) == 3 &&
+                contains(again.out, "metrics.csv went on past the checkpoint: its 3 line(s) "
+                                    "from epoch 3 on are dropped, those epochs are run again\n"),
+            behind_label + ": says that the logs' later lines are dropped and the epochs run "
+                           "again");
+      const RunDir behind = read_run(behind_label, behind_dir, 6, 3);
+      if (behind.complete) {
+        check(rows_without(behind.metrics, "epoch_time_s") ==
+                  rows_without(straight.metrics, "epoch_time_s"),
+              behind_label + ": metrics.csv has each epoch once, as the uncut run's");
+        check(behind.classes.rows == straight.classes.rows,
+              behind_label + ": and so has class_thresholds.csv");
+        check(without_stamp(behind.best) == without_stamp(straight.best) &&
+                  without_stamp(behind.last) == without_stamp(straight.last),
+              behind_label + ": the same best and last checkpoints");
+      }
+      // With nothing left to run, nothing is dropped.
+      const Run nothing = train_run(
+          behind_label + ", nothing left",
+          with(arguments(behind_dir, 3),
+               {"--resume", to_utf8(kept_dir / mic::util::to_path(early.front()))}));
+      check(contains(nothing.out, "nothing to do: the checkpoint is at epoch 2 and --epochs is 3") &&
+                read_csv(behind_dir / "metrics.csv").rows.size() == 6,
+            behind_label + ": a resume with no epoch left to run leaves the logs alone");
+    }
+  }
+
   // Nothing left to train.
   {
     const Run again = train_run(resumed_label + ", nothing left",
@@ -2875,6 +3003,43 @@ void check_sgd(const Paths& paths) {
   std::string where;
   check(same_arrays(last.training, ckpt::load(halves.last_path(), true, true).training, &where),
         label + ": and its momentum buffers are too (" + where + ")");
+
+  // Without momentum the optimizer has no state of its own; the run still
+  // carries on from its last checkpoint.
+  {
+    const std::string plain = label + " without momentum";
+    const auto without = [&](const fs::path& dir, int epochs) {
+      return with(arguments(dir, epochs), {"--momentum", "0"});
+    };
+    const fs::path whole_dir = paths.dir("sgd_plain_straight");
+    const fs::path cut_dir = paths.dir("sgd_plain_halves");
+    (void)train_run(plain, without(whole_dir, 4));
+    (void)train_run(plain + ", first half", without(cut_dir, 2));
+    const std::vector<std::string> first_last = role_files(cut_dir, "last");
+    if (first_last.size() == 1) {
+      const ckpt::Checkpoint half = ckpt::load(to_utf8(cut_dir / first_last.front()), false, true);
+      check(half.resumable && array_named(half.training, "resumable") != nullptr &&
+                std::none_of(half.training.begin(), half.training.end(),
+                             [](const ckpt::Array& a) { return a.name.starts_with("optimizer."); }),
+            plain + ": the last checkpoint has no optimizer tensors and is marked as one to "
+                    "carry on from");
+      const Run info = run_cli({"ckptinfo", to_utf8(cut_dir / first_last.front())});
+      check(info.code == 0 && contains(info.out, "mic train --resume can carry on from it"),
+            plain + ": ckptinfo says it can be resumed");
+    } else {
+      check(false, plain + ": the first half leaves one last checkpoint");
+    }
+    const Run carried =
+        train_run(plain + ", resumed", with(without(cut_dir, 4), {"--resume", to_utf8(cut_dir)}));
+    check(contains(carried.out, " at epoch 2\n"), plain + ": resumes at epoch 2");
+    const RunDir whole = read_run(plain, whole_dir, 4, 3);
+    const RunDir cut = read_run(plain + ", resumed", cut_dir, 4, 3);
+    if (whole.complete && cut.complete) {
+      check(rows_without(cut.metrics, "epoch_time_s") ==
+                rows_without(whole.metrics, "epoch_time_s"),
+            plain + ": a resumed run's metrics.csv is the uncut run's");
+    }
+  }
 
   ++checks;
   expect_refusal(
@@ -3846,6 +4011,57 @@ void check_smart(const Paths& paths) {
     }
   }
 
+  // ---- resumed from a checkpoint older than the controller's files. The run
+  // went on to epoch 5 after the checkpoint of epoch 2 was written, so the
+  // cycle's best on disk is of epoch 4 or 5 - not the epoch the checkpoint's
+  // record ranks. Carried on for one epoch under a floor no sample reaches,
+  // that epoch is the cycle's best there is: the file left from later must
+  // not stand for it (and become the milestone).
+  {
+    const std::string behind = label + ", resumed behind its files";
+    const fs::path behind_dir = paths.dir("smart_behind");
+    const fs::path kept_dir = paths.dir("smart_behind_kept");
+    (void)train_run(behind + ", first part", arguments(behind_dir, 3));
+    const std::vector<std::string> early = role_files(behind_dir, "last");
+    if (early.size() != 1) {
+      check(false, behind + ": the first part leaves one last checkpoint");
+    } else {
+      const fs::path kept = kept_dir / mic::util::to_path(early.front());
+      fs::create_directories(kept_dir);
+      fs::copy_file(behind_dir / mic::util::to_path(early.front()), kept);
+      (void)train_run(behind + ", second part",
+                      with(arguments(behind_dir, 6), {"--resume", to_utf8(behind_dir)}));
+      const fs::path cycle_best = behind_dir / "cycle_best.ckpt.h5";
+      const int later = ckpt::load(to_utf8(cycle_best), false).meta.epoch;
+      check(later > 2, behind + ": the cycle's best on disk is of a later epoch than the "
+                                "checkpoint (the check needs that)");
+      const Run again = train_run(behind, with(arguments(behind_dir, 4),
+                                               {"--resume", to_utf8(kept), "--min-threshold",
+                                                "0.999999"}));
+      check(contains(again.out,
+                     std::format("  cycle_best.ckpt.h5 is of epoch {}, after the checkpoint: the "
+                                 "cycle's best starts over\n",
+                                 later)) &&
+                contains(again.out, "its 3 line(s) from epoch 3 on are dropped"),
+            behind + ": says which files are of later epochs, and that the logs' later lines "
+                     "are dropped");
+      const Table metrics = read_csv(behind_dir / "metrics.csv");
+      check(metrics.rows.size() == 4 && metrics.cell(3, "epoch") == "3" &&
+                metrics.cell(3, "target_met") == "0",
+            behind + ": metrics.csv has each epoch once, the last below the target");
+      check(ckpt::load(to_utf8(cycle_best), false).meta.epoch == 3,
+            behind + ": the cycle's best is the epoch that was run, not the file left from "
+                     "later");
+      std::error_code error;
+      if (fs::is_regular_file(behind_dir / "milestone.ckpt.h5", error)) {
+        const ckpt::Checkpoint milestone =
+            ckpt::load(to_utf8(behind_dir / "milestone.ckpt.h5"), false);
+        check(milestone.meta.epoch != 3,
+              behind + ": an epoch below the target does not become the milestone");
+      }
+    }
+  }
+
   // ---- a cycle that fails. A threshold floor no sample reaches keeps every
   // epoch below the target from here on.
   const std::vector<std::string> blocked{"--resume", to_utf8(dir), "--min-threshold", "0.999999"};
@@ -3956,6 +4172,23 @@ void check_smart(const Paths& paths) {
                 rows_without(second.metrics, "epoch_time_s") ==
                     rows_without(first.metrics, "epoch_time_s"),
             label + ": the config a smart run wrote starts the same run again");
+      const Json derived = config.value("_derived", Json::object());
+      check(derived.contains("lr_cycle_epochs") && derived.contains("patience") &&
+                derived.contains("rescue") && !derived.contains("epochs") &&
+                !derived.contains("smart"),
+            label + ": config.json says which values the level gave (" + derived.dump() + ")");
+      // The same file with another level: that level's run, not level 3's
+      // values pinned.
+      const Run lower = run_cli({"train", "--config", to_utf8(level_dir / "config.json"),
+                                 "--smart", "1", "--dry-run", "--out-dir",
+                                 to_utf8(paths.dir("smart_level_lower"))});
+      check(lower.code == 0 &&
+                contains(lower.out,
+                         "smart level 1: 2 epochs in cycles of 3, lr 3.00e-04 down to 3.00e-05, "
+                         "pressure step 0.5, at most 1 rewinds, rescue off, patience 3 cycles, "
+                         "2 snapshots kept\n"),
+            label + ": the config of a level 3 run with --smart 1 is a level 1 run (" +
+                tail(lower.out) + ")");
     }
   }
 

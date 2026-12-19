@@ -166,8 +166,10 @@ CycleEnd SmartController::end_cycle(bool have_cycle_best,
       ceiling_ = true;
       end.event = CycleEvent::ceiling;
     } else {
+      // Half the step past the milestone's pressure - and never past full
+      // pressure, which a milestone made at 1 would otherwise be taken to.
       step_ /= 2.0;
-      p_try_ = p_stable_ + step_;
+      p_try_ = std::min(1.0, p_stable_ + step_);
       end.event = CycleEvent::rewind;
     }
   }

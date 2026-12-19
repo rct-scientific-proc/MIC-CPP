@@ -4,7 +4,11 @@
 // Precedence: options given on the command line > the config file > the
 // presets of --smart and --recall-first > defaults.
 // Every run writes the options it resolved to <out-dir>/config.json, which is
-// itself a valid config file.
+// itself a valid config file. The values the run worked out for itself - from
+// its --smart or --recall-first level, or a default that follows another
+// option - are listed again under "_derived": read back, they are worked out
+// anew from the options then in force, so that the file with another level
+// or rate gives that level's run and not this one's values pinned.
 //
 // The names are train.py's, so a config file written by either trainer reads
 // in the other (options only one of them has are named and passed over).
@@ -132,22 +136,28 @@ std::vector<OptionSpec> option_specs(Options& options);
 
 // Applies a config file's text to the options. given[i] says that specs[i]
 // was set on the command line, which then wins; on return it also says so for
-// every option the file set. Returns notes for the person (keys of train.py
-// that this trainer does not have). Throws std::invalid_argument naming the
-// key for an unknown one or a value of the wrong kind.
+// every option the file set. A value the file lists under "_derived" as the
+// one its run worked out is not set - resolve() works it out again - unless
+// it was changed in the file since. Returns notes for the person (keys of
+// train.py that this trainer does not have). Throws std::invalid_argument
+// naming the key for an unknown one or a value of the wrong kind.
 std::vector<std::string> apply_config(const std::vector<OptionSpec>& specs,
                                       std::vector<bool>& given, const std::string& json_text);
 
-// The options as the text of a config file. "config" and "dry-run" are left
-// out: neither says anything about the run the file describes.
-std::string dump_config(const std::vector<OptionSpec>& specs);
+// The options as the text of a config file. "config", "dry-run" and "resume"
+// are left out: they say how one process started, not what the run is - a
+// file that kept "resume" would carry on from the old checkpoint when it is
+// used to start the run again. `derived` is what resolve() returned: those
+// options are written a second time under "_derived" (see apply_config).
+std::string dump_config(const std::vector<OptionSpec>& specs,
+                        const std::vector<std::string>& derived = {});
 
 // Fills what is still unset and checks every value. `given` names the options
 // the person set themselves, on the command line or in the config file, as
 // config keys ("hn_alpha"): the presets of --smart and --recall-first fill
-// only what is not among them. Throws std::invalid_argument naming the
-// option.
-void resolve(Options& options, const std::vector<std::string>& given = {});
+// only what is not among them. Returns the config keys of the options it
+// filled in. Throws std::invalid_argument naming the option.
+std::vector<std::string> resolve(Options& options, const std::vector<std::string>& given = {});
 
 // What --smart LEVEL presets, 1 (quick) to 5 (a marathon).
 struct SmartPreset {

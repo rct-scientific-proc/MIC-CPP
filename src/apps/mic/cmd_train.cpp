@@ -197,8 +197,8 @@ int run_train(TrainCommand& command) {
       given_keys.push_back(command.specs[i].key());
     }
   }
-  train::resolve(options, given_keys);
-  train::run(options, train::dump_config(command.specs), std::cout);
+  const std::vector<std::string> derived = train::resolve(options, given_keys);
+  train::run(options, train::dump_config(command.specs, derived), std::cout);
   return 0;
 }
 

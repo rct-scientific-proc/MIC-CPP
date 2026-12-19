@@ -18,7 +18,9 @@
 //                     ("optimizer.<tensor>.exp_avg", ...), the gradient
 //                     scaler's ("scaler.scale", ...) and the hard-negative
 //                     miner's record ("miner.scores", "miner.seen"); float32
-//                     or int64
+//                     or int64. An optimizer with no tensors of its own
+//                     (SGD without momentum) leaves "resumable", one int64,
+//                     in their place
 //
 // /meta of a checkpoint:
 //   arch                 "resnet18" | "resnet34" | "resnet50" | "tiny"
@@ -61,6 +63,9 @@
 namespace mic::ckpt {
 
 inline constexpr std::string_view kCheckpointSuffix = ".ckpt.h5";
+// The /training array that stands in for an optimizer's tensors when it has
+// none, so that the file is still known as one a run carries on from.
+inline constexpr std::string_view kResumeMarker = "resumable";
 inline constexpr std::string_view kWeightsSuffix = ".weights.h5";
 inline constexpr std::int64_t kFormatVersion = 1;
 
@@ -145,9 +150,9 @@ struct Checkpoint {
   std::vector<Array> training;
   // Whether the file has a /training group, known even when load() was told
   // to leave the arrays out; and whether that group holds an optimizer's
-  // state, which is what a run needs to carry on (a smart run's milestone
-  // has the group for the trained weights beside averaged ones, and no
-  // optimizer).
+  // state (or the mark of an optimizer that has none), which is what a run
+  // needs to carry on (a smart run's milestone has the group for the trained
+  // weights beside averaged ones, and no optimizer).
   bool has_training = false;
   bool resumable = false;
 

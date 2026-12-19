@@ -267,6 +267,10 @@ void check_space() {
        "needs a number for \"step\""},
       {R"({"lr": {"type": "float", "low": 0.1, "high": 1, "log": true, "step": 0.1}})",
        "cannot have both \"log\" and a \"step\""},
+      {R"({"lr": {"type": "float", "low": 1, "high": 100, "log": true, "step": 1}})",
+       "cannot have both \"log\" and a \"step\""},
+      {R"({"epochs": {"type": "int", "low": 1, "high": 64, "log": true, "step": 2}})",
+       "cannot have both \"log\" and a \"step\""},
       {R"({"epochs": {"type": "int", "low": 1.5, "high": 4}})", "must be whole numbers"},
       {R"({"epochs": {"type": "int", "low": 1, "high": 4.5}})", "must be whole numbers"},
       {R"({"epochs": {"type": "int", "low": 1, "high": 4, "step": 1.5}})",
@@ -680,9 +684,12 @@ void check_stopping() {
         "score: a trial at the target ranks above any trial below it");
   check(train::score_of(false, 0.5, 0.0) > train::score_of(false, 0.4, 0.9),
         "score: below the target, the higher recall ranks first");
-  check(train::score_of(false, std::nan(""), 0.0) == -kInfinity &&
-            train::score_of(true, 1.0, std::nan("")) == -kInfinity,
-        "score: a number that is none ranks last");
+  check(train::score_of(false, std::nan(""), 0.0) == -kInfinity,
+        "score: a recall that is no number ranks last");
+  check(train::score_of(true, 0.9, std::nan("")) == 0.0 &&
+            train::score_of(true, 0.9, std::nan("")) > train::score_of(false, 0.999, 1.0),
+        "score: at the target with no hard negatives to reject, a trial still ranks above "
+        "every trial below the target");
 
   // ---- behind the others
   using Curves = std::vector<std::vector<double>>;

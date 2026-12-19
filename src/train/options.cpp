@@ -19,6 +19,11 @@ namespace {
 
 using Json = nlohmann::ordered_json;
 
+// The key of a written config file under which the values the run worked out
+// for itself are listed again. Both trainers pass over a key that starts
+// with an underscore, so train.py reads the file as before.
+constexpr const char* kDerivedKey = "_derived";
+
 // Options train.py has and this trainer does not. A config file written for
 // train.py may carry them: they are passed over, with a note when they are
 // set to something.
@@ -520,6 +525,19 @@ std::vector<std::string> apply_config(const std::vector<OptionSpec>& specs,
     throw std::invalid_argument("--config: the top level must be a JSON object");
   }
 
+  // What the run that wrote the file worked out for itself, by key.
+  std::vector<std::pair<std::string, Json>> derived;
+  if (const auto listed = root.find(kDerivedKey); listed != root.end() && listed->is_object()) {
+    for (const auto& [raw, value] : listed->items()) {
+      derived.emplace_back(canonical_key(raw), value);
+    }
+  }
+  const auto worked_out = [&derived](const std::string& key, const Json& value) {
+    return std::any_of(derived.begin(), derived.end(), [&](const auto& entry) {
+      return entry.first == key && entry.second == value;
+    });
+  };
+
   std::vector<std::string> notes;
   std::vector<std::string> seen;
   for (const auto& [raw, value] : root.items()) {
@@ -561,6 +579,9 @@ std::vector<std::string> apply_config(const std::vector<OptionSpec>& specs,
     if (given[index] || value.is_null()) {
       continue;  // the command line wins; null means not specified
     }
+    if (worked_out(key, value)) {
+      continue;  // not the person's choice: resolve() works it out again
+    }
     const bool optional_number = std::holds_alternative<std::optional<int>*>(spec->target) ||
                                  std::holds_alternative<std::optional<double>*>(spec->target);
     if (optional_number && value.is_boolean()) {
@@ -581,13 +602,22 @@ std::vector<std::string> apply_config(const std::vector<OptionSpec>& specs,
   return notes;
 }
 
-std::string dump_config(const std::vector<OptionSpec>& specs) {
+std::string dump_config(const std::vector<OptionSpec>& specs,
+                        const std::vector<std::string>& derived) {
   Json root = Json::object();
+  Json worked_out = Json::object();
   for (const OptionSpec& spec : specs) {
-    if (spec.name == "config" || spec.name == "dry-run") {
+    if (spec.name == "config" || spec.name == "dry-run" || spec.name == "resume") {
       continue;
     }
-    root[spec.key()] = std::visit(ToJson{}, spec.target);
+    const std::string key = spec.key();
+    root[key] = std::visit(ToJson{}, spec.target);
+    if (std::find(derived.begin(), derived.end(), key) != derived.end()) {
+      worked_out[key] = root[key];
+    }
+  }
+  if (!worked_out.empty()) {
+    root[kDerivedKey] = std::move(worked_out);
   }
   return root.dump(2) + "\n";
 }
@@ -607,10 +637,12 @@ const RecallFirstPreset& recall_first_preset(int level) {
   return kRecallFirstPresets[static_cast<std::size_t>(level - 1)];
 }
 
-void resolve(Options& o, const std::vector<std::string>& given) {
+std::vector<std::string> resolve(Options& o, const std::vector<std::string>& given) {
   const auto is_given = [&given](std::string_view key) {
     return std::find(given.begin(), given.end(), key) != given.end();
   };
+  // The options filled in here, for config.json to tell from the given ones.
+  std::vector<std::string> derived;
 
   // What must hold before a preset fills anything in.
   require(!(o.smart && o.ramp_epochs > 0),
@@ -625,15 +657,19 @@ void resolve(Options& o, const std::vector<std::string>& given) {
     const RecallFirstPreset& preset = recall_first_preset(*o.recall_first);
     if (!is_given("ramp_epochs") && !o.smart) {
       o.ramp_epochs = preset.ramp_epochs;
+      derived.emplace_back("ramp_epochs");
     }
     if (!is_given("hn_alpha")) {
       o.hn_alpha = preset.hn_alpha;
+      derived.emplace_back("hn_alpha");
     }
     if (!is_given("hn_alpha_end")) {
       o.hn_alpha_end = preset.hn_alpha_end;
+      derived.emplace_back("hn_alpha_end");
     }
     if (!is_given("imbalance_ratio_start") && preset.imbalance_ratio_start) {
       o.imbalance_ratio_start = preset.imbalance_ratio_start;
+      derived.emplace_back("imbalance_ratio_start");
     }
   }
 
@@ -643,32 +679,23 @@ void resolve(Options& o, const std::vector<std::string>& given) {
     preset = smart_preset(*o.smart);
     if (preset.rescue && !is_given("rescue")) {
       o.rescue = true;
+      derived.emplace_back("rescue");
     }
   }
-  if (!o.epochs) {
-    o.epochs = preset.epochs;
-  }
-  if (!o.patience) {
-    o.patience = preset.patience;
-  }
-  if (!o.lr_min) {
-    o.lr_min = o.lr / preset.lr_min_divisor;
-  }
-  if (!o.lr_cycle_epochs) {
-    o.lr_cycle_epochs = preset.lr_cycle_epochs;
-  }
-  if (!o.pressure_step) {
-    o.pressure_step = preset.pressure_step;
-  }
-  if (!o.max_rewinds) {
-    o.max_rewinds = preset.max_rewinds;
-  }
-  if (!o.keep_top_k) {
-    o.keep_top_k = preset.keep_top_k;
-  }
-  if (!o.rescue_ema) {
-    o.rescue_ema = preset.rescue_ema;
-  }
+  const auto fill = [&derived](auto& option, const auto& value, const char* key) {
+    if (!option) {
+      option = value;
+      derived.emplace_back(key);
+    }
+  };
+  fill(o.epochs, preset.epochs, "epochs");
+  fill(o.patience, preset.patience, "patience");
+  fill(o.lr_min, o.lr / preset.lr_min_divisor, "lr_min");
+  fill(o.lr_cycle_epochs, preset.lr_cycle_epochs, "lr_cycle_epochs");
+  fill(o.pressure_step, preset.pressure_step, "pressure_step");
+  fill(o.max_rewinds, preset.max_rewinds, "max_rewinds");
+  fill(o.keep_top_k, preset.keep_top_k, "keep_top_k");
+  fill(o.rescue_ema, preset.rescue_ema, "rescue_ema");
 
   one_of("--arch", o.arch, {"resnet18", "resnet34", "resnet50", "tiny"});
   one_of("--lr-schedule", o.lr_schedule, {"cosine", "constant"});
@@ -745,6 +772,7 @@ void resolve(Options& o, const std::vector<std::string>& given) {
           "--crt-lr must be a positive number");
 
   (void)parse_augmentations(o.augment);  // throws, naming the entry
+  return derived;
 }
 
 }  // namespace mic::train

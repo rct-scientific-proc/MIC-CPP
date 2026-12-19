@@ -575,8 +575,8 @@ Built build_trial(const SearchRequest& request, const Space& space, const Point&
       given_keys.push_back(specs[i].key());
     }
   }
-  resolve(built.options, given_keys);
-  built.config_json = dump_config(specs);
+  const std::vector<std::string> derived = resolve(built.options, given_keys);
+  built.config_json = dump_config(specs, derived);
   return built;
 }
 
@@ -720,7 +720,9 @@ Space parse_space(const std::string& json_text) {
         bad_space(raw, "needs a \"step\" above 0 and no larger than the distance from \"low\" "
                        "to \"high\"");
       }
-      if (d.log && stepped && d.step != 1.0) {
+      // A whole number on a log scale still moves in steps of 1, which may be
+      // said; a real number on a log scale has no step, 1 included.
+      if (d.log && stepped && (d.kind == Dimension::Kind::real || d.step != 1.0)) {
         bad_space(raw, "cannot have both \"log\" and a \"step\"");
       }
       if (d.kind == Dimension::Kind::integer) {
@@ -907,6 +909,11 @@ Point suggest(const Space& space, const std::vector<Observation>& history, std::
 // ---- stopping a trial -------------------------------------------------------------------
 
 double score_of(bool target_met, double recall, double specificity) {
+  // At the target with no hard negative to reject there is no specificity:
+  // the trial still ranks above every one below the target.
+  if (target_met && std::isnan(specificity)) {
+    return 0.0;
+  }
   const double score = target_met ? specificity : recall - 1.0;
   return std::isnan(score) ? -std::numeric_limits<double>::infinity() : score;
 }

@@ -109,7 +109,9 @@ Point suggest(const Space& space, const std::vector<Observation>& history, std::
 // ---- stopping a trial ---------------------------------------------------------------
 
 // A trial's score for one epoch: specificity at the recall target, or
-// recall - 1 below it.
+// recall - 1 below it. At the target on a dataset whose validation split has
+// no hard negatives (the specificity is not a number) it is 0: the lowest
+// score of a trial at the target, above every trial below it.
 double score_of(bool target_met, double recall, double specificity);
 
 // Whether a trial should be given up after its latest epoch. `current` holds
