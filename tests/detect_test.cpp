@@ -3,11 +3,14 @@
 //
 //   mic_detect_test <fixtures>
 //
-// The directory is the one cpp/tests/make_model_fixtures.py wrote:
+// The directory is the one mic_make_fixtures wrote (tests/kit/detect_cases.cpp):
 // detect_cases.h5 holds made-up probabilities per window and what
-// inference.py's own functions make of them, and detect_gt_<n>.json the
-// ground-truth file of each case. Files this test writes go into
-// <fixtures>/detect_test_scratch, removed at the end.
+// tests/kit/oracle_detect.cpp makes of them, and detect_gt_<n>.json the
+// ground-truth file of each case. Scores, and the thresholds taken from
+// them, must match exactly: each is one single-precision subtraction from 1.
+// ROC areas are ratios of whole numbers, so they must match to rounding.
+// Files this test writes go into <fixtures>/detect_test_scratch, removed at
+// the end.
 #include "detect/detect.h"
 #include "h5/h5.h"
 #include "util/path.h"
@@ -173,7 +176,7 @@ void check_image(const std::string& what, const Json& spec, const Json& image,
       same = same && found[i].x == want[0].get<std::int64_t>() &&
              found[i].y == want[1].get<std::int64_t>() &&
              found[i].class_index == want[2].get<std::int32_t>() &&
-             close(found[i].score, want[3].get<double>(), 1e-7) &&
+             found[i].score == want[3].get<double>() &&
              found[i].w == grid.window_width && found[i].h == grid.window_height;
     }
     expect(same, what + ": the detections themselves");
@@ -211,7 +214,7 @@ void check_image(const std::string& what, const Json& spec, const Json& image,
       const bool same_score =
           want_score.is_null() ? !point.score.has_value()
                                : point.score.has_value() &&
-                                     close(*point.score, want_score.get<double>(), 1e-7);
+                                     *point.score == want_score.get<double>();
       expect(point.id == id_text(want.at("id")) &&
                  point.class_name == want.at("class").get<std::string>() &&
                  close(point.x, want.at("x").get<double>(), 1e-9) &&
@@ -249,7 +252,7 @@ void check_analytics(const std::string& what, const std::optional<detect::Analyt
     for (std::size_t i = 0; i < want_spec.size(); ++i) {
       const detect::SpecAtRecall& row = got->spec_at_recall[i];
       expect(close(row.target, want_spec[i].at("target").get<double>(), 1e-12) &&
-                 close(row.threshold, want_spec[i].at("threshold").get<double>(), 1e-9) &&
+                 row.threshold == want_spec[i].at("threshold").get<double>() &&
                  close(row.recall, want_spec[i].at("recall").get<double>(), 1e-12) &&
                  close(row.specificity, want_spec[i].at("specificity").get<double>(), 1e-12),
              std::format("{}: at {} recall: threshold {}, recall {}, specificity {}", what,
@@ -268,7 +271,7 @@ void check_analytics(const std::string& what, const std::optional<detect::Analyt
       const Json& auc = row_want.at("auc");
       const bool same_auc = auc.is_null() ? !row.auc.has_value()
                                           : row.auc.has_value() &&
-                                                close(*row.auc, auc.get<double>(), 1e-6);
+                                                close(*row.auc, auc.get<double>(), 1e-12);
       expect(row.name == row_want.at("class").get<std::string>() &&
                  row.points == row_want.at("points").get<std::int64_t>() &&
                  row.hit == row_want.at("hit").get<std::int64_t>() &&
@@ -307,7 +310,7 @@ void check_analytics(const std::string& what, const std::optional<detect::Analyt
 void check_cases(const fs::path& fixtures) {
   const h5::File file = h5::open_file(to_utf8(fixtures / "detect_cases.h5"));
   const std::vector<std::string> cases = h5::link_names(file.get());
-  expect(cases.size() >= 6, std::format("detect_cases.h5 holds {} cases", cases.size()));
+  expect(cases.size() >= 7, std::format("detect_cases.h5 holds {} cases", cases.size()));
   int with_analytics = 0;
   int labelled = 0;
   for (const std::string& name : cases) {
@@ -342,7 +345,7 @@ void check_cases(const fs::path& fixtures) {
     with_analytics += analytics ? 1 : 0;
     check_analytics("case " + name, analytics, expected.at("analytics"), classes);
   }
-  expect(with_analytics >= 4 && labelled >= 20,
+  expect(with_analytics >= 6 && labelled >= 30,
          std::format("{} cases with analytics over {} labelled images", with_analytics,
                      labelled));
 }
