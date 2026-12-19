@@ -3,7 +3,7 @@
 //
 //   mic_loader_test <fixtures>/u8_rgb.h5
 //
-// The file is one of those cpp/tests/make_fixtures.py writes. Every batch is
+// The file is one of those mic_make_fixtures writes. Every batch is
 // compared byte for byte with a plain ImageReader read of the same rows.
 #include "data/batch_loader.h"
 #include "data/snippet_file.h"

@@ -3,11 +3,12 @@
 //
 //   mic_h5_test DIR
 //
-// DIR holds the files of tests/make_fixtures.py. Hand-made LZF streams cover
+// DIR is the directory mic_make_fixtures wrote. Hand-made LZF streams cover
 // every form the format has, and a small compressor written here (the format
 // has only two kinds of item) round-trips buffers through the decoder. The
-// LZF files h5py wrote are read back whole against the checksums numpy
-// computed, then with their chunks damaged, which must fail cleanly. Files
+// LZF files the kit wrote (with h5py's filter, compressed by tests/kit/lzf.h)
+// are read back whole against the checksums the kit computed from the arrays
+// it wrote, then with their chunks damaged, which must fail cleanly. Files
 // written here go to DIR/h5_test_scratch.
 #include "h5_support.h"
 
@@ -347,7 +348,7 @@ void test_lzf_files(const fs::path& fixtures, const fs::path& scratch) {
     check(packed >= 3, std::format("{}: {} chunks went through LZF", name, packed));
     const std::string want = expected.at(name).at("checksum").get<std::string>();
     const std::string got = std::format("{:#018x}", file_checksum(path));
-    check(got == want, std::format("{}: checksum {} , numpy has {}", name, got, want));
+    check(got == want, std::format("{}: checksum {} , the kit has {}", name, got, want));
   }
   {
     const std::vector<Chunk> chunks = chunks_of(to_utf8(fixtures / "u8_lzf.h5"));

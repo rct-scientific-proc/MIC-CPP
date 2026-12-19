@@ -13,7 +13,9 @@
 // One difference from the Python pipeline: it resizes uint8 images as uint8,
 // rounding to whole grey levels, where this resizes them as float. When a
 // resize runs on a uint8 file a pixel differs by up to about one grey level
-// (0.004). Every other case agrees to rounding error (tests/engine_test.cpp).
+// (0.004); every other case agrees with it to rounding error. The steps above
+// are what tests/engine_test.cpp holds this file to, against the plain-loop
+// resize of tests/kit/oracle_resize.h.
 #pragma once
 
 #include "data/snippet_file.h"

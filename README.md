@@ -979,62 +979,53 @@ difference is the memory layout the network runs in (see Evaluating).
 ## Tests
 
 ```sh
-python cpp/tests/make_fixtures.py build/test-fixtures        # once; needs h5py and numpy
-python cpp/tests/make_model_fixtures.py build/test-fixtures  # once; needs the trainer's environment
 ctest --test-dir build/<preset>
 ```
 
-The two scripts are run by a person, once per machine. They write the test
-files (about 400 MB) with Python because the real datasets and the reference
-answers are Python's. `ctest` runs thirteen tests, C++ programs all, and
-nothing else.
+Everything is C++ and nothing runs Python. `ctest` first runs
+`make_fixtures`, which writes the files the tests read, and then the thirteen
+tests.
 
-`make_fixtures.py` writes 44 small dataset files with h5py: every image dtype,
-contiguous, chunked, gzip, LZF, shuffle, big-endian, another writer's column
-types, a file with everything a writer may add around the snippets (per-image
-datasets of every element type, a mask table, groups, attributes, references),
-one file per rule of the format broken, and seven for `mic optimize-h5` to
-refuse or not. It records what `mic` must print for each, with the checksums
-computed in numpy.
+`mic_make_fixtures DIR` writes every file a test reads and, beside it, what
+the test must find there. `ctest` gives it `build/<preset>/test-fixtures`;
+`-DMIC_TEST_FIXTURES=<dir>` points elsewhere, and `-DMIC_BUILD_TESTS=OFF`
+leaves the tests out. A full set takes about 25 s and 280 MB, most of the
+space being the weights of a ResNet-18 and a ResNet-50. A directory that
+already holds what this build of the program writes is left alone: `--force`
+writes it again, and naming groups writes only those.
 
-`make_model_fixtures.py` records what the Python trainer's own code computes:
-52 metric cases from `metrics.py`, 96 preprocessing cases from `dataset.py`,
-and five small trained networks saved the way `train.py` saves, converted, and
-scored by `evaluate.py`. For `mic infer` it writes 32 image files in every form
-Pillow writes with the pixels each must give, six sets of made-up window
-probabilities with what `inference.py`'s functions make of them, and, for the
-three networks whose scenes Pillow can write, scenes tiled from test snippets
-with what `inference.py` printed and wrote for them. For `mic optimize-h5` it
-runs `optimize_h5.py` over twenty combinations of file and options and keeps
-the files it wrote. For `mic train` it writes a dataset whose training split
-holds 600 hard negatives, twelve of them made to look like a genuine class,
-and records which rows those are. And it saves nine files with `torch.save`:
-a ResNet-18's state dict, three small dicts under pickle protocols 2, 4 and 5
-with half-precision, integer and `Parameter` entries, and five that are not
-the state dict of a ResNet.
+The answers come from `tests/kit`, which shares no code with `src/` but the
+HDF5 handles. The kit is plain where `mic` is quick: it loops where `mic`
+calls a library, tries every cut where `mic` sorts, and runs its resize and
+its ResNet in double precision. A test that checked `mic` against itself would
+pass whatever `mic` did.
+
+| Group | What it writes |
+|---|---|
+| `datasets` | 21 valid dataset files, written through the HDF5 C API with h5py's conventions: every image dtype and band count, contiguous, chunked, gzip, shuffle, Fletcher-32, LZF, big-endian, another writer's column types, one without a test split, one of five rows, one with everything a writer may add around the snippets (per-image datasets of every element type, a mask table, groups, attributes), references and soft links. 16 files that each break one rule of [h5_format.md](h5_format.md), and 6 valid files `mic optimize-h5` must still refuse. `expected.json` holds what `mic validate` must report for each, with checksums worked out from the arrays written. |
+| `metrics` | 55 cases of softmax outputs and labels (random, heavily tied, weighted by the labeller's confidence, with populations missing) and what every metric gives for them. |
+| `detect` | 7 sliding-window cases (52 images, 1050 windows of made-up probabilities, GeoLabeller ground truth) and for each the window grid, the decisions, the ground-truth scores and the analytics. |
+| `images` | 33 image files in every form a scene comes in (PNG from 1 to 16 bits with palettes and transparency, BMP, JPEG, TIFF), with the pixels a reader must return and the scene a model is given; and 3 files that are not images. |
+| `train` | `train_mined.h5`, whose training split is nearly all hard negatives, 12 of them planted look-alikes that the miner must find. |
+| `torch` | A ResNet-18 as torchvision initialises it, saved as a PyTorch state dict through LibTorch and as a weights file with a self-test; and the eight small PyTorch files of [tests/data/torch](tests/data/torch/README.md), which only Python can write and which are kept in the repository. |
+| `models` | Five small networks trained by `mic train` on datasets they can learn, a few seconds each: ResNet-18, ResNet-50 and `tiny`; RGB, grey and four bands; uint8, uint16, float16 and float32; native and resized inputs; per-class thresholds, confidence weights and class rescue. Each checkpoint carries a self-test whose logits the kit's own network computed from real test rows. For `mic infer`, scenes tiled from test snippets in PNG, TIFF and BMP, with ground truth. This is the one group that runs `mic`: the networks are inputs to the tests, and the answers about them are still the kit's. |
+| `preprocess` | 144 batches of stored images, each with the tensor preprocessing must make of it: every pixel type and band count; enlarged, reduced, along one axis or not resized; with and without ImageNet normalisation. |
 
 | Test | What it checks |
 |---|---|
-| `h5` | The HDF5 layer. LZF: hand-made streams in every form the format has, sixty buffers through a compressor written in the test and back, malformed streams, the LZF files h5py wrote read against numpy's checksums, and files with a damaged chunk, which must fail with an error. Datasets written in pieces, and rows, attributes and whole objects carried between files for every element type. |
+| `h5` | The HDF5 layer. LZF: hand-made streams in every form the format has, sixty buffers through a compressor written in the test and back, malformed streams, the kit's LZF files read against its checksums, and files with a damaged chunk, which must fail with an error. Datasets written in pieces, and rows, attributes and whole objects carried between files for every element type. |
 | `loader` | Every batch byte for byte against a plain read, an epoch abandoned at each of its batches, a read error on a worker thread, destruction mid-epoch, caller-supplied buffers. |
-| `metrics` | Threshold sweep, per-class thresholds, recall aggregates, specificity, ROC area, calibration and confidence weights against `metrics.py` on the 52 cases. |
-| `checkpoint` | Files written and read back, every malformed file refused with its message, run-directory lookup, files written by the converter. |
-| `image` | The image reader: the 32 Pillow-written files pixel for pixel (JPEG data within one grey level, CMYK within six), 31 TIFFs the test writes itself with libtiff in the forms Pillow does not write (tiles, separate planes, up to eight bands, signed and 32/64-bit samples, floats, min-is-white, BigTIFF, Zstandard), files that are not images, names outside ASCII, and how a scene is fitted to a model's bands. |
-| `detect` | Window grids, detections, ground-truth scoring and the analytics over all windows against `inference.py`'s functions on the six cases; ground-truth files that are broken, empty or ambiguous. |
-| `engine` | Weights loaded into the C++ networks, preprocessing against `dataset.py` on the 96 cases in both memory layouts, probabilities against PyTorch's for the five networks, on the CPU and on CUDA. PyTorch state dicts through `mic`'s own reader: the ResNet-18 file against the converter's copy of it bit for bit, values worked out by formula under the three pickle protocols, files written by LibTorch's pickler for the three networks (also with a `module.` prefix, nested in a dict, under a name outside ASCII), and twelve files refused, each by name - three of them made in the test by writing a good archive anew with a change: the mark of a big-endian machine, and two tensors under one name, beside the same two under two names. The focal loss against its formula worked in double precision for every option, and at logits of +-200; the SGD stepper against LibTorch's own; AdamW and SGD rebuilt from their saved state carrying on bit for bit; the gradient scaler put back. The augmentations against flips and quarter turns made the plain way: rotations by 0, 90, 180 and 270 degrees, a plane turned by 30 degrees on an input that is not square, angles on both sides of zero, how often each is chosen, untouched samples bit for bit, the same choices for the same seed, epoch and batch. A trainer's averaged weights against the update rule step by step, a frozen backbone, a fresh final layer, a reset optimizer, and the weighted loss against the samples' own losses. |
-| `fixtures` | The command line in-process: `mic validate` and `mic readbench` over every dataset file. Counts, image format and checksums must match through both read paths and several thread and batch settings, and every broken file must be refused with its message. |
-| `evaluate` | The command line in-process: `mic ckptinfo --verify` and `mic evaluate` over the five networks. The report must be the one `evaluate.py` wrote, the confusion matrix the same; on CUDA, in full and mixed precision, within a few decisions. Then eight refusals (wrong classes, wrong bands, a weights file, an unconverted run, ...). |
-| `infer` | The command line in-process: `mic infer` over the scenes `inference.py` was run on must print its lines and write its detections and ground-truth results; on CUDA within a few decisions. For all five networks, a scene the test tiles from the dataset's test snippets must give each window the probabilities `mic evaluate` gives that row, which covers float scenes and scenes of four bands. Then the options (directories, `-r`, `--windows`, `--grayscale`, the default output directory) and fifteen refusals. |
+| `metrics` | Threshold sweep, per-class thresholds, recall aggregates, specificity, ROC area, calibration and confidence weights on the 55 cases: every decision exactly, every fraction to a few units in the last place. |
+| `checkpoint` | The five checkpoints `mic train` wrote, read against the kit's own reading of them: the metadata, every tensor, the parameter count. Files written and read back, every malformed file refused with its message, run-directory lookup, the converter named for a run that holds only a PyTorch file. |
+| `image` | The image reader: the 33 files pixel for pixel (JPEG within the error its encoder and decoder make, CMYK within a few levels), about thirty TIFFs the test writes itself with libtiff in the forms it has not seen yet (tiles, separate planes, up to eight bands, signed and 32/64-bit samples, floats, min-is-white, BigTIFF, Zstandard), files that are not images, names outside ASCII, and how a scene is fitted to a model's bands. |
+| `detect` | Window grids, decisions, detections, ground-truth scoring and the analytics over all windows on the 7 cases, scores and thresholds exactly; ground-truth files that are broken, empty or ambiguous. |
+| `engine` | Preprocessing on the 144 cases in both memory layouts, against the kit's resize. Weights loaded into the C++ networks, and the probabilities of the five networks against the kit's network, on the CPU and on CUDA. PyTorch state dicts through `mic`'s own reader: the ResNet-18 file against the kit's weights file of the same tensors bit for bit, the small files' values by formula under the three pickle protocols, files written by LibTorch's pickler for the three architectures (also with a `module.` prefix, nested in a dict, under a name outside ASCII), and twelve files refused, each by name - three of them made in the test by writing a good archive anew with a change: the mark of a big-endian machine, and two tensors under one name, beside the same two under two names. The focal loss against its formula worked in double precision for every option, and at logits of +-200; the SGD stepper against LibTorch's own; AdamW and SGD rebuilt from their saved state carrying on bit for bit; the gradient scaler put back. The augmentations against flips and quarter turns made the plain way: rotations by 0, 90, 180 and 270 degrees, a plane turned by 30 degrees on an input that is not square, angles on both sides of zero, how often each is chosen, untouched samples bit for bit, the same choices for the same seed, epoch and batch. A trainer's averaged weights against the update rule step by step, a frozen backbone, a fresh final layer, a reset optimizer, and the weighted loss against the samples' own losses. `mic_engine_test DIR SECTION` runs one section. |
+| `fixtures` | The command line in-process: `mic validate` and `mic readbench` over every dataset file. Counts, image format and checksums must be the kit's through both read paths and several thread and batch settings, and every broken file must be refused with its message. |
+| `evaluate` | The command line in-process: `mic ckptinfo --verify` and `mic evaluate` over the five networks. The self-test rows must get the probabilities of the kit's network, which covers the whole path from the file to the softmax; every decision, the confusion matrix, recalls, specificity, ROC areas, calibration and recall by confidence must be what the kit works out from the probabilities `mic` wrote. On CUDA the same, in full and mixed precision, with the probabilities held to looser bounds. Then the options and eight refusals (wrong classes, wrong bands, a weights file, an unconverted run, ...). |
+| `infer` | The command line in-process: `mic infer` over the scenes of the model cases, with their ground truth. The window grid, decisions, detections, ground-truth scores and analytics must be what the kit works out from the window probabilities `mic` wrote. A window that lies exactly on a snippet must get the probabilities `mic evaluate` gives that row, and for the `tiny` network a few windows straddling snippets those of the kit's network. The two networks no scene file can hold (float pixels, four bands) run over a TIFF mosaic of their snippets. Then `--grayscale`, the options (directories, `-r`, `--windows`, the default output directory) and the refusals. |
 | `train` | The parts first: the random generator against its published values, the miner, the capped and the class-balanced draw (budgets, the random share, repeated classes, the same draw for the same seed on every platform), a draw turned into rows, labels and loss weights, the learning-rate schedule, the controller through scripted cycles (every decision, the snapshots it keeps, class rescue, its record written and read back from the start, the middle of a cycle and the ceiling), the two ends of the pressure, the option table with the `--smart` and `--recall-first` presets, config files. Then `mic train` in-process, about 120 short runs on the CPU: everything a run prints and writes, `result.json` against the run's own files, a dry run that must write nothing, the checkpoints through `mic ckptinfo --verify` and `mic evaluate`, a network that learns its dataset, the planted look-alikes at the head of the mined list, a run stopped and resumed against the same run left alone (logs, mined list, weights and optimizer state identical), starting weights (a file, a PyTorch state dict giving the very run its converted copy gives, a checkpoint, the order of the lookup, four bands, the bias), every loss option moving the first epoch's loss the way it should, per-class thresholds, SGD, config precedence and a `train.py` config, early stopping replayed from the run's own log. Then what steers a run: the ramp and a smart run replayed from their own logs by a controller in the test (the rate, pressure, loss weight, ratio and event of every epoch), a rewind to the milestone and the ceiling after it, class rescue reaching the loss weights and the draw, averaged weights in validation and in the checkpoints, a frozen backbone whose weights must not move and must move once released, classifier re-training in each of its forms (the checkpoint it starts on, a new optimizer, the class weights, logit offset, mined draw and averaging it puts aside, its own rate, a fresh final layer, done again after another main epoch), augmentations, and confidence weights from the file's column - all but the last also stopped and resumed against the run left alone. About 65 refusals, each of which must leave nothing behind. On CUDA: mixed precision, the scaler in the checkpoint, a resume, and a smart run with averaging, augmentations and re-training at once. `mic_train_test DIR SECTION` runs one section. |
 | `search` | The parts first: the space file (what it may say, read back as written, 32 refusals), draws before any trial has scored (in range, on the steps, the end values as often as the others, evenly in the logarithm, the same for the same seed and trial), draws once trials have scored (on functions with a known best point they gather round it - a number, a logarithmic one, a choice, stepped whole numbers, all four at once - and beat random draws; the best tenth of the trials lead the draw, whatever order they ran in, and never more than 25 of them), the stopping rule case by case. Then the hook a run offers a search, through `train::run` itself: every epoch reported as `metrics.csv` has it, a run stopped where it is told with its files complete and the epochs before it unchanged, no checkpoint to resume from, classifier re-training left out. Then `mic search` in-process on the CPU. A study over a learning rate that learns and one that does not, in an order that forces a stop whichever way they differ: every draw must be the sampler's for the study's own record and every stop the rule's for its own scores, the folders, logs and tables the ones the record names, the weights kept for the best trial alone. A study whose scores are fixed by its options, so that which trials are stopped, and after which epoch, is known beforehand: two of six are, the stopped ones count when the next point is drawn, and `--no-prune`, `--prune-warmup` and `--prune-startup` each change the outcome as they should; a trial of a study carried on is stopped by the scores of the trials before it, read back from the study file. A study run in two goes against the sampler, the command it names for the best trial run and compared, a trial the search was stopped in run again at the point the record holds for it, study files it did not write refused and left alone. What wins between command line, space, config file and defaults; trials that fail, and five in a row; about thirty refusals, none of which leaves a folder; `--dry-run`. `mic_search_test DIR SECTION` runs one section. |
-| `optimize` | The command line in-process: `mic optimize-h5` over every valid dataset file, plain and with `--drop-removed --sort-split`. The output must hold the rows, counts and image checksum numpy computed for the input, read straight from the file, and everything else in the input is walked and looked up in the output. Twenty runs are compared with the files `optimize_h5.py` wrote for the same options, dataset by dataset; resized images within one level, on the CPU and on CUDA. Then gzip, sizes, names outside ASCII, the `.part` file, and about forty refusals, each of which must leave nothing behind. |
-
-The fixture directory is found at `build/test-fixtures` whichever build
-directory is used; `-DMIC_TEST_FIXTURES=<dir>` points elsewhere, and
-`-DMIC_BUILD_TESTS=OFF` leaves the tests out.
-
-The test files need not be the ones a result was first seen with: a set
-written afresh, on the CPU, passes the same thirteen tests.
+| `optimize` | The command line in-process: `mic optimize-h5` over every valid dataset file, plain and with `--drop-removed --sort-split`. The output must hold the rows, counts and image checksum the kit computed for the input, read straight from the file, and everything else in the input is walked and looked up in the output. Twenty sets of options, dataset by dataset; resized images against the kit's resize, rounded as their type is, on the CPU and on CUDA. Then gzip, sizes, names outside ASCII, the `.part` file, and about forty refusals, each of which must leave nothing behind. |
 
 ## A folder that runs on its own
 
@@ -1095,8 +1086,10 @@ src/util/      UTF-8 paths, text padding, digit grouping, the random generator
 src/apps/mic/  the CLI: cli.cpp parses, one cmd_*.cpp per group of
                subcommands, main.cpp is a few lines
 tools/         pt_to_mic.py, the checkpoint converter (Python, run by hand)
-tests/         the C++ tests, and the two Python scripts that write their
-               files (run by hand)
+tests/         the C++ tests and mic_make_fixtures, which writes their files
+tests/kit/     the files' writers and the plain-code answers the tests are
+               checked against; shares nothing with src/ but the HDF5 handles
+tests/data/    the few input files C++ cannot write: PyTorch pickles
 ```
 
 Only `src/engine` sees LibTorch's headers. Its public headers are torch-free, so

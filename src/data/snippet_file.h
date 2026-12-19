@@ -180,7 +180,7 @@ std::string storage_warning(const SnippetFile& file);
 //   image_hash = sum(b[i]) + 0x9E3779B97F4A7C15 * sum(b[i] * (i + 1))
 //   checksum   = sum over rows r of image_hash(r) * (2 r + 1)
 // all modulo 2^64, over the bytes of the image as stored (little-endian).
-// tests/make_fixtures.py computes the same in numpy.
+// tests/kit/snippets.h computes the same from the arrays it writes.
 std::uint64_t image_hash(std::span<const std::byte> image) noexcept;
 inline std::uint64_t row_checksum(std::int64_t row, std::span<const std::byte> image) noexcept {
   return image_hash(image) * (2 * static_cast<std::uint64_t>(row) + 1);
