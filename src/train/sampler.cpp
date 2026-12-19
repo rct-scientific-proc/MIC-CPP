@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <format>
+#include <iterator>
 #include <numeric>
 #include <stdexcept>
 
@@ -188,43 +189,48 @@ std::vector<std::int64_t> ImbalanceCapSampler::draw(int epoch) const {
   if (budget >= hard_negatives_.size()) {
     positions.insert(positions.end(), hard_negatives_.begin(), hard_negatives_.end());
   } else {
-    std::vector<std::int64_t> pool = hard_negatives_;
     const auto random_share =
         static_cast<std::size_t>(std::llround(random_frac_ * static_cast<double>(budget)));
     const std::size_t mined = miner_ == nullptr || random_share >= budget ? 0 : budget - random_share;
+    std::vector<std::int64_t> drawn;
     if (mined > 0) {
       // Weighted sampling without replacement (Efraimidis and Spirakis): give
       // each candidate the key log(u) / weight and keep the largest keys.
       // That is the same distribution as drawing one at a time with
       // probability proportional to weight among those left.
       const std::span<const double> scores = miner_->scores();
-      std::vector<std::pair<double, std::int64_t>> keyed(pool.size());
-      for (std::size_t i = 0; i < pool.size(); ++i) {
-        const double weight = scores[static_cast<std::size_t>(pool[i])] + 1e-8;
-        keyed[i] = {std::log(rng.uniform()) / weight, pool[i]};
+      std::vector<std::pair<double, std::int64_t>> keyed(hard_negatives_.size());
+      for (std::size_t i = 0; i < hard_negatives_.size(); ++i) {
+        const std::int64_t p = hard_negatives_[i];
+        const double weight = scores[static_cast<std::size_t>(p)] + 1e-8;
+        keyed[i] = {std::log(rng.uniform()) / weight, p};
       }
       std::nth_element(keyed.begin(), keyed.begin() + static_cast<std::ptrdiff_t>(mined),
                        keyed.end(), [](const auto& a, const auto& b) { return a > b; });
-      for (std::size_t i = 0; i < pool.size(); ++i) {
-        pool[i] = keyed[i].second;
-      }
       // nth_element settles which candidates are in front, not their order:
-      // that is the library's, and differs between compilers. Both parts are
-      // sorted, so that the epoch's order depends on the seed and the scores
-      // alone.
-      std::sort(pool.begin(), pool.begin() + static_cast<std::ptrdiff_t>(mined));
-      // The rest of the budget, uniformly from those not mined.
-      std::vector<std::int64_t> rest(pool.begin() + static_cast<std::ptrdiff_t>(mined),
-                                     pool.end());
-      std::sort(rest.begin(), rest.end());
+      // that is the library's, and differs between compilers. The mined are
+      // put in rising order, and so are the rest, so that the epoch's order
+      // depends on the seed and the scores alone.
+      drawn.resize(mined);
+      for (std::size_t i = 0; i < mined; ++i) {
+        drawn[i] = keyed[i].second;
+      }
+      std::sort(drawn.begin(), drawn.end());
+      // The rest of the budget, uniformly from those not mined: the hard
+      // negatives, which are in rising order, less the mined ones.
+      std::vector<std::int64_t> rest;
+      rest.reserve(hard_negatives_.size() - mined);
+      std::set_difference(hard_negatives_.begin(), hard_negatives_.end(), drawn.begin(),
+                          drawn.end(), std::back_inserter(rest));
       partial_shuffle(rest, budget - mined, rng);
-      std::copy(rest.begin(), rest.begin() + static_cast<std::ptrdiff_t>(budget - mined),
-                pool.begin() + static_cast<std::ptrdiff_t>(mined));
+      drawn.insert(drawn.end(), rest.begin(),
+                   rest.begin() + static_cast<std::ptrdiff_t>(budget - mined));
     } else {
-      partial_shuffle(pool, budget, rng);
+      drawn = hard_negatives_;
+      partial_shuffle(drawn, budget, rng);
+      drawn.resize(budget);
     }
-    positions.insert(positions.end(), pool.begin(),
-                     pool.begin() + static_cast<std::ptrdiff_t>(budget));
+    positions.insert(positions.end(), drawn.begin(), drawn.end());
   }
 
   rng.shuffle(positions);

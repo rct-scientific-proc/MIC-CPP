@@ -105,8 +105,8 @@ class ImbalanceCapSampler {
  private:
   std::vector<std::int32_t> labels_;
   std::int32_t hard_negative_;
-  std::vector<std::int64_t> genuine_;
-  std::vector<std::int64_t> hard_negatives_;
+  std::vector<std::int64_t> genuine_;         // positions, in rising order
+  std::vector<std::int64_t> hard_negatives_;  // likewise: draw() relies on the order
   double ratio_;
   const HardNegativeMiner* miner_;
   double random_frac_;
