@@ -32,6 +32,57 @@ Every image is fully labelled: an object nobody marked is taken for ground.
 Images are split into train, validate and test as wholes, so that the
 hard negatives of validation come from images the detector never trained on.
 
+## Running it
+
+```sh
+mic detect-train survey.geolabel --metres 12 --pixels 24 --out-dir det
+mic detect-mine survey.geolabel --detector det/detector.h5 --out chips.h5
+mic train chips.h5 --out-dir cls
+mic detect --detector det/detector.h5 --classifier cls --project survey.geolabel --split test
+mic detect --detector det/detector.h5 --classifier cls new_scenes/ --gsd 0.5
+```
+
+| Step | What it does | What it writes |
+|---|---|---|
+| `detect-train` | Splits the project's images into train, validate and test as wholes, and resamples each so that `--metres` of ground is `--pixels` pixels. Trains a CenterNet - a heat map of object centres a quarter of the image's size, one map a class, and an offset within each cell - on tiles of the train images, half of them centred near labels. After each epoch it runs over the validation images and keeps the best epoch: one that reaches `--recall-target` (0.98) of the validation objects with the fewest false alarms, or, while none does, the one that finds the most. The threshold is the highest score at which the target is reached, or the floor when it is not | `detector.h5` (the best epoch), `detector_last.h5`, `metrics.csv`, `splits.json`, `config.json` |
+| `detect-mine` | Runs the detector over every image of the project at `--threshold` (0.1, below the detector's own so that the classifier sees its near misses) and matches its proposals to the labels | A dataset file in `mic`'s format: a chip of every object found, of every mistake (as `hard_negative`) and of every object missed, with each image's split, and where each chip came from |
+| `train` | `mic train`, as for any dataset file | A classifier's run directory |
+| `detect` | The detector's proposals, a chip cut round each, and the classifier's verdict on it by its checkpoint's thresholds | `detections.json`: each accepted proposal's position, class, the detector's and the classifier's scores; `--keep-rejected` adds the rest. With a project, the summary says what the detector alone and the cascade found and missed |
+
+Two rules keep the classifier's chips honest. The detector often puts more
+than one peak on an object; of proposals within `--suppress-metres` (the
+object's size) of each other on the ground, only the highest is kept. And a
+proposal that found no object but lies within `--object-metres` of a label
+is not mined as a hard negative: it sits on an object, off its centre, and a
+chip of it would teach the classifier to reject the objects themselves.
+
+Images are read as `mic infer` reads them, with libtiff for (Geo)TIFFs and
+nothing for map projections: the ground an image covers comes from the
+project (GeoLabeller's geodesic size, or the pixel size of a UTM affine), or
+from `--gsd`. 16-bit and float images are stretched to bytes from their 2nd
+to their 98th percentile, band by band. A project's image that is not where
+it says is looked for beside the project and in each `--images` folder, by
+its file name; two images found as one file that way are refused.
+
+Each command finds what would stop it before its long pass, not after: the
+images that are not there, and an `--out` or `--out-dir` whose folder cannot
+be made (it is made first, and taken away again if the run stops). When the
+images that validate hold no label, `detect-train` chooses the threshold and
+the best epoch on the train images, and says so. `--tile 32` needs
+`--batch-size` 2 or more.
+
+On CUDA the three commands run their networks in mixed precision, with the
+losses and the scores in single precision; `--no-amp` turns it off. A
+ResNet-18 detector on tiles of 256 pixels trains 1.6 times as fast with it
+(72 batches of 16 in 1.4 s against 2.3 s on an RTX 4070), to the same recall
+and average precision. The three commands read the images on up to four
+threads, a few ahead of the one the network is on, and always in the
+project's order. `detect-mine` cuts the chips while each image is in memory
+and keeps them in `<out>.chips.tmp` beside the dataset until its last step.
+
+The sections that follow are the specification: every rule above is stated
+there exactly.
+
 ## The project file
 
 GeoLabeller's project (`*.geolabel`, JSON, format 5.x). What `mic` reads:
@@ -359,3 +410,30 @@ convolutions in half precision, the losses and the scores in single.
 `metrics.csv` (one line per epoch: loss, recall and false alarms per image
 at the floor and at the threshold, average precision, threshold, seconds),
 `splits.json` and `config.json`.
+
+## A measured run
+
+On the tests' project - 12 RGB scenes of about 120 m square at 0.4 to 0.6 m a
+pixel, each with 9 objects of three classes and 4 unlabelled look-alikes -
+with the `tiny` networks from random weights, on the CPU with four threads
+(Windows 11, the desktop of the timings in [tests.md](tests.md)):
+
+| Step | Options | Seconds | Result |
+|---|---|---|---|
+| `detect-train` | `--object-metres 8 --tile 128 --epochs 60 --batch-size 4 --lr 2e-3` | 11.1 | best epoch 40: all 18 validation objects found, average precision 0.91; the 0.98 recall target is reached at 0.1252, the threshold, with 1.5 false alarms an image |
+| `detect-mine` | | 0.1 | 146 chips: 101 objects found, 7 missed, 38 mistakes as hard negatives; 12 proposals left out as lying on an object |
+| `train` | `--input-size 32 --epochs 20 --augment hflip --augment vflip --augment rot90` | 2.6 | validation recall 1.0, specificity 0.5 (3 of 6 hard negatives rejected) |
+| `detect` on the 2 test scenes | | 0.1 | detector alone: 17 of 18 objects, 2.5 false alarms an image; cascade: 17 of 18, 1.5 |
+| `detect --threshold 0.05` | | 0.1 | detector alone: 17 of 18 objects, 9.5 false alarms an image; cascade: 17 of 18, 3.0 |
+
+The `cascade_pipeline` test runs exactly this, and holds each step to bounds
+looser than these numbers: a network this small, trained this briefly, comes
+out differently for another seed, and for another platform's arithmetic.
+Over seeds 0 to 6 the detector's validation AP ranged from 0.91 to 1.0; at
+the floor it found 16 to 18 of the 18 test objects with 4 to 15 false alarms
+an image, and the cascade kept all but at most 2 of those finds and 0 to 3 of
+the false alarms. Small objects train less steadily. CenterNet's rule gives
+an object 3 cells across or less (12 pixels at the stride of 4) a Gaussian of
+radius 0, a single hot cell. At the objects' true size, 6 m, and 40 epochs,
+the AP over seeds 0 to 6 ranged from 0.09 to 1.0; with 60 epochs, over seeds 1
+to 6, from 0.88 to 1.0. More epochs, or a larger `--object-metres`, steady it.

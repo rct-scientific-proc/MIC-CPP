@@ -104,7 +104,7 @@ with h5py.File("dataset.h5", "r") as f:
 
 ## Checking a File
 
-`mic validate dataset.h5` (the C++ command line, see `README.md`) checks a
+`mic validate dataset.h5` (the C++ command line, see [datasets.md](datasets.md)) checks a
 file against this document and prints its classes, the rows per split and the
 image format; `--checksum` also reads every image. The Python programs run the
 same checks (`validate_h5` in `dataset.py`) whenever they open a file.
