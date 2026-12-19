@@ -98,6 +98,10 @@ struct Mapping {  // a dict, in the order of the file
 struct Opaque {};  // a Python object this reader does not rebuild
 struct Mark {};
 
+// How deep the functions that rebuild a tensor may be nested: torch.save
+// nests them twice at most (a tensor of a subclass, in a Parameter).
+constexpr int kReduceDepth = 8;
+
 struct Object {
   std::variant<std::monostate, bool, std::int64_t, double, std::string, Global, Storage,
                Sequence, Mapping, torch::Tensor, Opaque, Mark>
@@ -137,7 +141,12 @@ class Unpickler {
   Unpickler(const std::string& path, std::span<const char> pickle,
             caffe2::serialize::PyTorchStreamReader& archive)
       : path_(path), pickle_(pickle), archive_(archive) {}
+  Unpickler(const Unpickler&) = delete;
+  Unpickler& operator=(const Unpickler&) = delete;
+  ~Unpickler() { dismantle(); }
 
+  // The value the pickle builds. It is this object's: it is taken apart when
+  // the object goes (see dismantle), so use it while the object lives.
   Ref run();
 
  private:
@@ -183,6 +192,45 @@ class Unpickler {
     return std::string(take(static_cast<std::size_t>(length)));
   }
 
+  // The values are taken apart with a list, not with the call stack. A
+  // pickle nested tens of thousands deep - no writer makes one, a crafted
+  // file can - would otherwise be freed one destructor inside the other until
+  // the stack is gone; and a list that holds itself would never be freed.
+  void dismantle() noexcept {
+    try {
+      std::vector<Ref> pending = std::move(stack_);
+      pending.insert(pending.end(), std::make_move_iterator(taken_.begin()),
+                     std::make_move_iterator(taken_.end()));
+      taken_.clear();
+      pending.push_back(std::move(root_));
+      for (auto& entry : memo_) {
+        pending.push_back(std::move(entry.second));
+      }
+      memo_.clear();
+      while (!pending.empty()) {
+        const Ref object = std::move(pending.back());
+        pending.pop_back();
+        if (!object) {
+          continue;
+        }
+        if (auto* const sequence = std::get_if<Sequence>(&object->value)) {
+          for (Ref& item : sequence->items) {
+            pending.push_back(std::move(item));
+          }
+          sequence->items.clear();
+        } else if (auto* const mapping = std::get_if<Mapping>(&object->value)) {
+          for (auto& [key, value] : mapping->items) {
+            pending.push_back(std::move(key));
+            pending.push_back(std::move(value));
+          }
+          mapping->items.clear();
+        }
+      }
+    } catch (...) {
+      // Out of memory for the list: what is left is freed the ordinary way.
+    }
+  }
+
   // -- the stack --
   void push(Ref object) { stack_.push_back(std::move(object)); }
   Ref pop() {
@@ -191,7 +239,15 @@ class Unpickler {
     }
     Ref object = std::move(stack_.back());
     stack_.pop_back();
+    keep(object);
     return object;
+  }
+  // A list or dictionary taken off the stack is noted, so that it is among
+  // what dismantle takes apart whoever holds it when the reading stops.
+  void keep(const Ref& object) {
+    if (as<Sequence>(object) != nullptr || as<Mapping>(object) != nullptr) {
+      taken_.push_back(object);
+    }
   }
   Ref& top() {
     if (stack_.empty() || as<Mark>(stack_.back()) != nullptr) {
@@ -206,6 +262,9 @@ class Unpickler {
         std::vector<Ref> items(std::make_move_iterator(stack_.begin() + static_cast<std::ptrdiff_t>(i) + 1),
                                std::make_move_iterator(stack_.end()));
         stack_.resize(i);
+        for (const Ref& item : items) {
+          keep(item);
+        }
         return items;
       }
     }
@@ -303,11 +362,27 @@ class Unpickler {
     const std::int64_t offset = integer(args[1], "a tensor's offset");
     const std::vector<std::int64_t> size = integers(args[2], "a tensor's shape");
     const std::vector<std::int64_t> stride = integers(args[3], "a tensor's strides");
-    // as_strided checks the view against the storage's length.
+    // A tensor is at most as long as its data. as_strided checks that the
+    // view stays inside the storage, which a stride of 0 does at any length:
+    // a few bytes would then stand for a tensor of any size, made in full
+    // when it is copied out.
+    std::int64_t elements = 1;
+    for (const std::int64_t extent : size) {
+      if (extent < 0 || (extent > 0 && elements > storage->elements / extent)) {
+        fail(std::format("gives a tensor more elements than its data holds ({})",
+                         storage->elements));
+      }
+      elements *= extent;
+    }
     return make(storage_tensor(*storage).as_strided(size, stride, offset));
   }
 
-  Ref reduce(const Ref& callable, const Ref& arguments) {
+  // `depth` counts the functions that rebuild what another function built.
+  Ref reduce(const Ref& callable, const Ref& arguments, int depth = 0) {
+    if (depth > kReduceDepth) {
+      fail("rebuilds a tensor through more functions, one inside the other, than any file "
+           "torch.save wrote");
+    }
     const Global* const global = as<Global>(callable);
     const Sequence* const args = as<Sequence>(arguments);
     if (global == nullptr || args == nullptr) {
@@ -347,7 +422,7 @@ class Unpickler {
     // attributes). The tensor is what the function builds.
     if (global->module == "torch._tensor" && global->name == "_rebuild_from_type_v2" &&
         args->items.size() >= 3) {
-      return reduce(args->items[0], args->items[2]);
+      return reduce(args->items[0], args->items[2], depth + 1);
     }
     return make(Opaque{});
   }
@@ -372,6 +447,8 @@ class Unpickler {
   std::size_t at_ = 0;
   std::vector<Ref> stack_;
   std::unordered_map<std::uint64_t, Ref> memo_;
+  std::vector<Ref> taken_;
+  Ref root_;
   std::map<std::string, torch::Tensor> storages_;
 };
 
@@ -388,7 +465,8 @@ Ref Unpickler::run() {
         (void)unsigned_le(8);
         break;
       case '.':  // STOP
-        return pop();
+        root_ = pop();
+        return root_;
 
       case 'N':
         push(make(std::monostate{}));
@@ -525,6 +603,7 @@ Ref Unpickler::run() {
         break;
       case '0':  // POP
         if (!stack_.empty()) {
+          keep(stack_.back());
           stack_.pop_back();
         }
         break;

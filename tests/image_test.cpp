@@ -663,6 +663,20 @@ void check_names(const fs::path& fixtures, const fs::path& scratch) {
       expect(false, std::format("{} under another name: {}", copy.from, error.what()));
     }
   }
+
+  // A JPEG cut off part-way decodes to a picture whose rest is grey: it is
+  // refused, not scored as if it were whole.
+  {
+    std::ifstream in(fixtures / "scenes" / "rgb.jpg", std::ios::binary);
+    const std::string whole((std::istreambuf_iterator<char>(in)),
+                            std::istreambuf_iterator<char>());
+    const fs::path cut = scratch / "cut_short.jpg";
+    std::ofstream out(cut, std::ios::binary | std::ios::trunc);
+    out.write(whole.data(), static_cast<std::streamsize>(whole.size() * 3 / 5));
+    out.close();
+    expect_error([&] { image::read(to_utf8(cut)); }, "the JPEG is cut short",
+                 "a JPEG cut off at three fifths");
+  }
 }
 
 // ---- fitting a scene to a model -------------------------------------------------------

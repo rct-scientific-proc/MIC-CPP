@@ -423,7 +423,9 @@ std::vector<std::int32_t> final_prediction(const Probabilities& probs,
   std::vector<std::int32_t> predicted = genuine_argmax(probs);
   const std::int32_t hn = probs.hard_negative();
   for (std::size_t i = 0; i < predicted.size(); ++i) {
-    if (static_cast<double>(scores[i]) < thresholds.of(predicted[i])) {
+    // Accepted at or above the threshold, as apply_threshold counts it: a
+    // score that is not a number is at or above nothing, and is rejected.
+    if (!(static_cast<double>(scores[i]) >= thresholds.of(predicted[i]))) {
       predicted[i] = hn;
     }
   }

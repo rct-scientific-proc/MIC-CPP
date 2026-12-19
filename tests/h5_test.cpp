@@ -564,6 +564,31 @@ void test_copies(const fs::path& fixtures, const fs::path& scratch) {
             h5::read_string_attribute(target.get(), "exporter") ==
                 std::optional<std::string>("GeoLabeller 2.1"),
         "copy_attributes: values read back");
+  {
+    // An attribute that holds several values where one is read: refused, not
+    // read into the room for one. (Written with the library itself.)
+    const h5::File odd = h5::create_file(to_utf8(scratch / "array_attributes.h5"));
+    const hsize_t four = 4;
+    const hid_t space = H5Screate_simple(1, &four, nullptr);
+    const std::int64_t numbers[4] = {1, 2, 3, 4};
+    const hid_t integers =
+        H5Acreate2(odd.get(), "version", H5T_STD_I64LE, space, H5P_DEFAULT, H5P_DEFAULT);
+    const bool wrote_numbers = integers >= 0 && H5Awrite(integers, H5T_NATIVE_INT64, numbers) >= 0;
+    const hid_t text_type = H5Tcopy(H5T_C_S1);
+    H5Tset_size(text_type, 8);
+    const char texts[4][8] = {"alpha", "beta", "gamma", "delta"};
+    const hid_t strings = H5Acreate2(odd.get(), "format", text_type, space, H5P_DEFAULT, H5P_DEFAULT);
+    const bool wrote_texts = strings >= 0 && H5Awrite(strings, text_type, texts) >= 0;
+    H5Aclose(integers);
+    H5Aclose(strings);
+    H5Tclose(text_type);
+    H5Sclose(space);
+    check(wrote_numbers && wrote_texts, "array attributes: written");
+    expect_error("an integer attribute that is an array", "is not a single integer",
+                 [&] { (void)h5::read_integer_attribute(odd.get(), "version"); });
+    expect_error("a string attribute that is an array", "is not a single string",
+                 [&] { (void)h5::read_string_attribute(odd.get(), "format"); });
+  }
 
   for (const char* name : {"palette", "notes"}) {
     check(same(dataset_content(h5::open_dataset(source.get(), name)),

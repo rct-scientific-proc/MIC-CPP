@@ -315,6 +315,22 @@ void run_plain() {
          "aggregate names");
   expect_refused([] { (void)metrics::parse_recall_agg("mean"); }, "an unknown aggregate");
 
+  {
+    // A sample whose probabilities are not numbers is rejected, by the same
+    // rule that counts it as rejected.
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const std::vector<float> values{0.7F, 0.2F, 0.1F, nan, nan, nan, 0.1F, 0.1F, 0.8F};
+    const metrics::Probabilities probs{values, 3, 3};
+    metrics::Thresholds half;
+    half.global = 0.5;
+    expect(metrics::final_prediction(probs, half) == (std::vector<std::int32_t>{0, 2, 2}),
+           "a score that is not a number is rejected");
+    const std::vector<std::int32_t> labels{0, 2, 2};
+    const metrics::OperatingPoint point =
+        metrics::apply_threshold(probs, labels, half, metrics::RecallAgg::macro);
+    expect(point.specificity == 1.0, "and counted as rejected");
+  }
+
   expect(metrics::confidence_weight(0, 0.25, "linear") == 1.0, "unrated weight");
   expect(metrics::confidence_weight(1, 0.25, "linear") == 0.25, "linear at rating 1");
   expect(metrics::confidence_weight(3, 0.25, "linear") == 0.625, "linear at rating 3");

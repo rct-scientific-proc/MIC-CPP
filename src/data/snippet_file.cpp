@@ -1,6 +1,7 @@
 #include "data/snippet_file.h"
 
 #include "h5/h5.h"
+#include "util/text.h"
 
 #include <algorithm>
 #include <bit>
@@ -278,6 +279,16 @@ SnippetFile SnippetFile::open(const std::string& path, const OpenOptions& option
     }
     if (out.classes_.empty()) {
       throw FormatError(std::format("{}: 'classes' is empty", path));
+    }
+    // The names go into every checkpoint's metadata and every report, which
+    // are JSON: bytes in another encoding would stop a run at its first save.
+    for (std::size_t c = 0; c < out.classes_.size(); ++c) {
+      if (!util::valid_utf8(out.classes_[c])) {
+        throw FormatError(std::format(
+            "{}: 'classes' holds a name that is not UTF-8 text: class {} (written in another "
+            "encoding, Latin-1 perhaps)",
+            path, c));
+      }
     }
     if (out.classes_.back() != kHardNegativeName) {
       throw FormatError(std::format("{}: last class must be '{}', got '{}'", path,

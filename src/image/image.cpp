@@ -153,9 +153,17 @@ Scene read_jpeg(const FileBytes& file, const std::string& path) {
   const int status = tjDecompress2(decoder.handle, file.data(), size,
                                    reinterpret_cast<unsigned char*>(scene.pixels.data()), width,
                                    0, height, gray ? TJPF_GRAY : TJPF_RGB, TJFLAG_ACCURATEDCT);
-  if (status != 0 && tjGetErrorCode(decoder.handle) != TJERR_WARNING) {
-    throw Error(std::format("{}: cannot decode the JPEG ({})", path,
-                            tjGetErrorStr2(decoder.handle)));
+  if (status != 0) {
+    const std::string why = tjGetErrorStr2(decoder.handle);
+    if (tjGetErrorCode(decoder.handle) != TJERR_WARNING) {
+      throw Error(std::format("{}: cannot decode the JPEG ({})", path, why));
+    }
+    // A warning leaves a picture - but when it says the data ran out, a
+    // picture whose rest is grey, which would be scored as if it were whole.
+    // Pillow refuses such a file as well.
+    if (why.find("remature end") != std::string::npos) {
+      throw Error(std::format("{}: the JPEG is cut short ({})", path, why));
+    }
   }
   return scene;
 }
@@ -310,16 +318,21 @@ Scene read_tiff_samples(TIFF* tiff, const std::string& path, const std::string& 
       tiff_failed(path, problem.empty() ? "its tile size makes no sense" : problem);
     }
     std::vector<std::byte> tile(static_cast<std::size_t>(tile_size));
+    // Counted in 64 bits: a position near the top of 32 bits plus a tile
+    // would come round to the start again, and the loop never end.
     for (std::size_t plane = 0; plane < planes; ++plane) {
-      for (std::uint32_t top = 0; top < height; top += tile_height) {
-        for (std::uint32_t left = 0; left < width; left += tile_width) {
+      for (std::uint64_t top = 0; top < height; top += tile_height) {
+        for (std::uint64_t left = 0; left < width; left += tile_width) {
           const std::uint32_t index =
-              TIFFComputeTile(tiff, left, top, 0, static_cast<std::uint16_t>(plane));
+              TIFFComputeTile(tiff, static_cast<std::uint32_t>(left),
+                              static_cast<std::uint32_t>(top), 0,
+                              static_cast<std::uint16_t>(plane));
           if (TIFFReadEncodedTile(tiff, index, tile.data(), tile_size) < 0) {
             tiff_failed(path, problem);
           }
-          const std::size_t rows = std::min(tile_height, height - top);
-          const std::size_t columns = std::min(tile_width, width - left);
+          const auto rows = static_cast<std::size_t>(std::min<std::uint64_t>(tile_height, height - top));
+          const auto columns =
+              static_cast<std::size_t>(std::min<std::uint64_t>(tile_width, width - left));
           for (std::size_t row = 0; row < rows; ++row) {
             store(tile.data() + row * tile_width * per_pixel * in_bytes, columns * per_pixel,
                   samples, target(top + row, left, plane), step);
@@ -339,10 +352,12 @@ Scene read_tiff_samples(TIFF* tiff, const std::string& path, const std::string& 
   }
   std::vector<std::byte> strip(static_cast<std::size_t>(strip_size));
   for (std::size_t plane = 0; plane < planes; ++plane) {
-    for (std::uint32_t top = 0; top < height; top += rows_per_strip) {
-      const std::size_t rows = std::min(rows_per_strip, height - top);
+    for (std::uint64_t top = 0; top < height; top += rows_per_strip) {
+      const auto rows =
+          static_cast<std::size_t>(std::min<std::uint64_t>(rows_per_strip, height - top));
       const std::size_t values = rows * width * per_pixel;
-      const std::uint32_t index = TIFFComputeStrip(tiff, top, static_cast<std::uint16_t>(plane));
+      const std::uint32_t index = TIFFComputeStrip(tiff, static_cast<std::uint32_t>(top),
+                                                   static_cast<std::uint16_t>(plane));
       const tmsize_t got = TIFFReadEncodedStrip(tiff, index, strip.data(), strip_size);
       if (got < 0) {
         tiff_failed(path, problem);

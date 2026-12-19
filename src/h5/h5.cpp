@@ -724,18 +724,20 @@ std::optional<std::string> read_string_attribute(hid_t object, const std::string
   if (H5Tget_class(file_type.get()) != H5T_STRING) {
     throw Error("attribute '" + name + "' is not a string");
   }
+  // One string, whichever way it is stored: H5Aread fills as many elements
+  // as the attribute has, and there is room here for one.
+  const Dataspace space(H5Aget_space(attribute.get()));
+  if (!space) {
+    fail("cannot read the dataspace of attribute '" + name + "'");
+  }
+  if (element_count_of(space.get()) != 1) {
+    throw Error("attribute '" + name + "' is not a single string");
+  }
   if (H5Tis_variable_str(file_type.get()) > 0) {
     const Datatype memory_type(H5Tcopy(H5T_C_S1));
     if (!memory_type || H5Tset_size(memory_type.get(), H5T_VARIABLE) < 0 ||
         H5Tset_cset(memory_type.get(), H5Tget_cset(file_type.get())) < 0) {
       fail("cannot build the in-memory string type");
-    }
-    const Dataspace space(H5Aget_space(attribute.get()));
-    if (!space) {
-      fail("cannot read the dataspace of attribute '" + name + "'");
-    }
-    if (element_count_of(space.get()) != 1) {
-      throw Error("attribute '" + name + "' is not a single string");
     }
     // HDF5 allocates the C string; H5Treclaim frees it.
     char* raw = nullptr;
@@ -777,6 +779,14 @@ std::optional<std::int64_t> read_integer_attribute(hid_t object, const std::stri
   }
   if (H5Tget_class(file_type.get()) != H5T_INTEGER) {
     throw Error("attribute '" + name + "' is not an integer");
+  }
+  // As for a string: an array of integers would be read past the one below.
+  const Dataspace space(H5Aget_space(attribute.get()));
+  if (!space) {
+    fail("cannot read the dataspace of attribute '" + name + "'");
+  }
+  if (element_count_of(space.get()) != 1) {
+    throw Error("attribute '" + name + "' is not a single integer");
   }
   std::int64_t value = 0;
   if (H5Aread(attribute.get(), H5T_NATIVE_INT64, &value) < 0) {

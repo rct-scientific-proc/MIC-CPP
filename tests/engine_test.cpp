@@ -1569,7 +1569,49 @@ void run_torch_files(const fs::path& fixtures) {
   } catch (const std::exception& error) {
     expect(false, std::string("a name twice: ") + error.what());
   }
+  // Pickles no writer makes, each in the place of a good archive's own.
+  const auto crafted = [&](const char* name, const std::function<void(std::string&)>& edit) {
+    const fs::path target = scratch / name;
+    try {
+      rewrite_archive(pair, target, {}, edit);
+    } catch (const std::exception& error) {
+      expect(false, std::format("{}: {}", name, error.what()));
+    }
+    return to_utf8(target);
+  };
+  constexpr std::size_t kDeep = 200'000;
+  // Lists one inside the other: read with a stack of values, and freed with
+  // a list of them - not with one call inside the other for each level.
+  const std::string deep_lists = crafted("deep_lists.pth", [](std::string& pickle) {
+    pickle = "\x80\x02" + std::string(kDeep, ']') + std::string(kDeep - 1, 'a') + ".";
+  });
+  // A tensor rebuilt by a function that is handed a tensor rebuilt by a
+  // function, and so on: (function, None, (function, None, (...))).
+  const std::string deep_rebuild = crafted("deep_rebuild.pth", [](std::string& pickle) {
+    const std::string get{'h', '\0', 'N'};  // the function again, and None
+    pickle = "\x80\x02" "ctorch._tensor\n_rebuild_from_type_v2\n";
+    pickle += std::string{'q', '\0'};  // remembered as 0
+    for (std::size_t i = 0; i < kDeep; ++i) {
+      pickle += get;
+    }
+    pickle += ")" + std::string(kDeep, '\x87') + "R.";
+  });
+  // A tensor of 2^30 elements over the two its data holds, by a stride of 0.
+  std::size_t stretched = 0;
+  const std::string longer = crafted("longer_than_data.pth", [&stretched](std::string& pickle) {
+    const std::string was{'(', 'K', '\x02', 't', '(', 'K', '\x01', 't'};  // shape (2,), stride (1,)
+    const std::string now{'(', 'J', '\0', '\0', '\0', '\x40', 't', '(', 'K', '\0', 't'};
+    if (const std::size_t at = pickle.find(was); at != std::string::npos) {
+      pickle.replace(at, was.size(), now);
+      ++stretched;
+    }
+  });
+  expect(stretched == 1, "a tensor longer than its data: the pickle has no shape (2,) with "
+                         "stride (1,) to change");
   const std::vector<Refusal> refusals{
+      {"lists nested 200,000 deep", deep_lists, "does not hold a state dict"},
+      {"a tensor rebuilt through 200,000 functions", deep_rebuild, "one inside the other"},
+      {"a tensor longer than its data", longer, "more elements than its data holds"},
       {"the container of PyTorch before 1.6", file("torch_legacy.pth"), "older than 1.6"},
       {"a zip archive of something else", file("torch_other_zip.pth"), "torch.save"},
       {"a list", file("torch_list.pth"), "does not hold a state dict"},

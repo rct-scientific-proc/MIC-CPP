@@ -344,6 +344,19 @@ void make_invalid(const fs::path& out, Random& rng, Expected& expected) {
   }
   write_text(out / "bad_not_hdf5.h5", junk);
   expected.invalid["bad_not_hdf5.h5"] = "cannot open";
+
+  {
+    // A class name in Latin-1. A generator of its own: the files made after
+    // this one stay as they were.
+    Random own(0xC1A55E5ULL);
+    Snippets s;
+    columns(s, n, own);
+    s.classes = {"alpha", "b\xE9ta", "gamma", "hard_negative"};
+    s.images = pixels(n, 3, "uint8", own);
+    write_snippets(out / "bad_class_utf8.h5", s);
+    expected.invalid["bad_class_utf8.h5"] =
+        "'classes' holds a name that is not UTF-8 text: class 1";
+  }
 }
 
 // ---- valid files added later: LZF, extras, references ---------------------------------

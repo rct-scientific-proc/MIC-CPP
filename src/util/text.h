@@ -24,6 +24,48 @@ inline std::size_t utf8_length(std::string_view text) {
   return count;
 }
 
+// Whether the bytes are well-formed UTF-8: no stray or missing continuation
+// byte, no overlong form, no surrogate, nothing past U+10FFFF. What a JSON
+// writer needs of a string before it will write it.
+inline bool valid_utf8(std::string_view text) {
+  const auto* at = reinterpret_cast<const unsigned char*>(text.data());
+  const unsigned char* const end = at + text.size();
+  while (at < end) {
+    const unsigned char lead = *at;
+    if (lead < 0x80U) {
+      ++at;
+      continue;
+    }
+    // The bytes that follow, and the range of the first of them.
+    int more = 0;
+    unsigned char low = 0x80U;
+    unsigned char high = 0xBFU;
+    if (lead >= 0xC2U && lead <= 0xDFU) {
+      more = 1;
+    } else if (lead >= 0xE0U && lead <= 0xEFU) {
+      more = 2;
+      low = lead == 0xE0U ? 0xA0U : 0x80U;
+      high = lead == 0xEDU ? 0x9FU : 0xBFU;
+    } else if (lead >= 0xF0U && lead <= 0xF4U) {
+      more = 3;
+      low = lead == 0xF0U ? 0x90U : 0x80U;
+      high = lead == 0xF4U ? 0x8FU : 0xBFU;
+    } else {
+      return false;
+    }
+    if (end - at <= more || at[1] < low || at[1] > high) {
+      return false;
+    }
+    for (int i = 2; i <= more; ++i) {
+      if ((at[i] & 0xC0U) != 0x80U) {
+        return false;
+      }
+    }
+    at += more + 1;
+  }
+  return true;
+}
+
 // 1234567 as "1,234,567": the same on every platform, with no locale involved.
 inline std::string group_digits(std::int64_t value) {
   std::string digits = std::to_string(value);
