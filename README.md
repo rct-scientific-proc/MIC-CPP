@@ -1029,8 +1029,8 @@ pass whatever `mic` did.
 
 A whole `ctest` run, with the test files written afresh, takes about two
 minutes on Windows and under a minute on Linux, on a desktop with 20 hardware
-threads and an RTX 4070; a CUDA build adds half a minute for the same checks
-on the GPU. Writing the files is 40 s of that on Windows and 20 s on Linux,
+threads and an RTX 4070; a CUDA build adds 20 to 30 s for the same checks on
+the GPU. Writing the files is 40 s of that on Windows and 20 s on Linux,
 most of it training the ResNet-50 case, and a build whose files are already
 written skips it. The longest tests are `train` (40 s on Windows, 12 s on
 Linux) and `engine` (15 s and 5 s). `train` and `search` run LibTorch on two
