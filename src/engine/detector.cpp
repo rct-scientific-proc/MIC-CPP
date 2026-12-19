@@ -1,5 +1,6 @@
 #include "engine/detector.h"
 
+#include "engine/amp.h"
 #include "engine/optim.h"
 #include "engine/resnet.h"
 #include "engine/state.h"
@@ -9,7 +10,9 @@
 #include <cmath>
 #include <cstring>
 #include <format>
+#include <optional>
 #include <stdexcept>
+#include <tuple>
 #include <utility>
 
 namespace mic::engine {
@@ -98,9 +101,11 @@ struct Detector::Impl {
   Arch arch = Arch::resnet18;
   torch::Device device{torch::kCPU};
   std::string device_name;
+  bool amp = false;
   std::int64_t in_channels = 3;
   CenterNet model{nullptr};
   std::unique_ptr<FusedAdamW> optimizer;
+  std::optional<GradScaler> scaler;
 
   // Bytes (n, height, width, bands) to the network's input on the device.
   torch::Tensor input(std::span<const std::uint8_t> bytes, std::int64_t n, std::int64_t height,
@@ -142,6 +147,7 @@ Detector::Detector(const DetectorOptions& options) : impl_(std::make_unique<Impl
   }
   s.device = resolve_device(options.device);
   s.device_name = s.device.is_cuda() ? "cuda" : "cpu";
+  s.amp = options.amp && s.device.is_cuda();
   torch::manual_seed(options.seed);
   s.model = CenterNet(s.arch, options.classes, s.in_channels, detector_widths(options.arch));
   s.model->to(s.device);
@@ -152,6 +158,7 @@ Detector::Detector(Detector&&) noexcept = default;
 Detector& Detector::operator=(Detector&&) noexcept = default;
 
 const std::string& Detector::device() const noexcept { return impl_->device_name; }
+bool Detector::amp() const noexcept { return impl_->amp; }
 std::int64_t Detector::in_channels() const noexcept { return impl_->in_channels; }
 
 std::int64_t Detector::parameter_count() const {
@@ -204,6 +211,7 @@ void Detector::start_training(double lr, double weight_decay) {
   adamw.lr = lr;
   adamw.weight_decay = weight_decay;
   s.optimizer = std::make_unique<FusedAdamW>(s.model->parameters(), adamw);
+  s.scaler.emplace(s.device, s.amp);
 }
 
 void Detector::set_learning_rate(double lr) {
@@ -251,7 +259,16 @@ Detector::Loss Detector::train_step(std::span<const std::uint8_t> tiles, std::in
           .to(s.device)
           .to(torch::kFloat32);
 
-  auto [logits, predicted_offset] = s.model->forward(x);
+  torch::Tensor logits;
+  torch::Tensor predicted_offset;
+  {
+    const AutocastGuard autocast(s.device.type(), s.amp);
+    std::tie(logits, predicted_offset) = s.model->forward(x);
+  }
+  // The losses are formed in single precision whatever the network ran in:
+  // the focal loss lives on log p of very small p.
+  logits = logits.to(torch::kFloat32);
+  predicted_offset = predicted_offset.to(torch::kFloat32);
   // CenterNet's focal loss, p clamped as its reference code clamps it: at the
   // points' cells (heat 1), -(1 - p)^2 log p; elsewhere, -(1 - y)^4 p^2
   // log(1 - p); summed, over the points.
@@ -269,8 +286,9 @@ Detector::Loss Detector::train_step(std::span<const std::uint8_t> tiles, std::in
   const torch::Tensor loss = heat_loss + offset_loss;
 
   s.optimizer->zero_grad();
-  loss.backward();
-  s.optimizer->step();
+  s.scaler->scale(loss).backward();
+  s.optimizer->step(&*s.scaler);
+  s.scaler->update();
   return {heat_loss.item<double>(), offset_loss.item<double>()};
 }
 
@@ -299,7 +317,13 @@ Detector::Maps Detector::run(std::span<const std::uint8_t> image, std::int64_t h
     bytes = padded;
   }
   const torch::Tensor x = s.input(bytes, 1, padded_height, padded_width);
-  auto [logits, offset] = s.model->forward(x);
+  torch::Tensor logits;
+  torch::Tensor offset;
+  {
+    const AutocastGuard autocast(s.device.type(), s.amp);
+    std::tie(logits, offset) = s.model->forward(x);
+  }
+  logits = logits.to(torch::kFloat32);
   Maps maps;
   maps.height = (height + 3) / 4;
   maps.width = (width + 3) / 4;

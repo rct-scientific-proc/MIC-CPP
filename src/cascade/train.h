@@ -49,6 +49,7 @@ struct TrainOptions {
   std::optional<double> gsd;  // metres a pixel, for images the project gives no ground size
   std::string out_dir;        // the caller names it
   std::string device = "auto";
+  bool amp = true;  // mixed precision (CUDA only)
   bool progress = true;
   // Read the project and the images, report the splits and the sizes, and
   // stop before training.

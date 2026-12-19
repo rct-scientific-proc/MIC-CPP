@@ -216,12 +216,13 @@ MineResult run_detect_mine(const MineOptions& o, std::ostream& log) {
         o.detector, unnamed.size(), list(unnamed)));
   }
 
-  engine::Detector detector(meta.network(o.device));
+  engine::Detector detector(meta.network(o.device, o.amp));
   detector.load_state(file.model);
   const auto classes = static_cast<std::int64_t>(meta.classes.size());
   const auto hard_negative = static_cast<std::uint16_t>(classes);
-  log << std::format("detector: {} (epoch {}, {} on {}); proposals at {} and above\n",
-                     o.detector, meta.epoch, meta.arch, detector.device(), o.threshold);
+  log << std::format("detector: {} (epoch {}, {} on {}{}); proposals at {} and above\n",
+                     o.detector, meta.epoch, meta.arch, detector.device(),
+                     detector.amp() ? ", mixed precision" : "", o.threshold);
   log << std::format("chips: {} pixels over {} m; a proposal finds an object within {} m\n",
                      meta.pixels, meta.metres, meta.match_metres);
 

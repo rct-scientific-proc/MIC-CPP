@@ -30,6 +30,7 @@ struct MineOptions {
   std::optional<Split> new_split;
   std::optional<double> gsd;
   std::string device = "auto";
+  bool amp = true;  // the detector in mixed precision (CUDA only)
   bool progress = true;
 };
 

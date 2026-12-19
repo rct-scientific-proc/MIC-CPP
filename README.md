@@ -49,8 +49,8 @@ and the two together write the file GeoLabeller's Model Review opens
 | `mic train H5` | Trains ResNet-18/34/50 (or `tiny`, a ResNet-18 at an eighth of the width, for tests) on a dataset file: reach the recall target on the genuine classes, then raise hard-negative specificity at that recall. `--arch`, `--input-size`, `--epochs`, `--batch-size`, `--amp`, `--target-recall`, `--imbalance-ratio`, `--smart`, `--recall-first`, `--ema`, `--augment`, `--crt-epochs`, `--config`, `--resume`, `--dry-run`, `--out-dir`, and the loss and threshold options of `train.py` |
 | `mic search H5` | Trains many runs, each with options drawn from a search space - at random first, then where earlier runs scored well - stops the ones that fall behind, and names the best: `--trials`, `--space`, `--search-seed`, `--startup-trials`, `--no-prune`, `--prune-warmup`, `--prune-startup`, `--keep-checkpoints`, and every option of `mic train` |
 | `mic optimize-h5 IN OUT` | Rewrites a dataset file with contiguous, uncompressed images, carrying everything else in it along: `--resize`, `--compression gzip`, `--gzip-level`, `--drop-removed`, `--sort-split`, `--batch-size`, `--device` |
-| `mic detect-train PROJECT` | Trains the cascade's detector, a CenterNet over a ResNet backbone, on a GeoLabeller project's point labels: `--metres`, `--pixels`, `--arch`, `--object-metres`, `--match-metres`, `--suppress-metres`, `--split`, `--epochs`, `--tile`, `--recall-target`, `--gsd`, `--images`, `--dry-run`, `--out-dir` |
-| `mic detect-mine PROJECT` | Runs the detector over a project and writes a dataset file for `mic train`: what it found, its mistakes as hard negatives, and the objects it missed. `--detector`, `--out`, `--threshold`, `--max-negatives`, `--new-split` |
+| `mic detect-train PROJECT` | Trains the cascade's detector, a CenterNet over a ResNet backbone, on a GeoLabeller project's point labels: `--metres`, `--pixels`, `--arch`, `--object-metres`, `--match-metres`, `--suppress-metres`, `--split`, `--epochs`, `--tile`, `--recall-target`, `--gsd`, `--images`, `--amp`, `--dry-run`, `--out-dir` |
+| `mic detect-mine PROJECT` | Runs the detector over a project and writes a dataset file for `mic train`: what it found, its mistakes as hard negatives, and the objects it missed. `--detector`, `--out`, `--threshold`, `--max-negatives`, `--new-split`, `--amp` |
 | `mic detect` | Runs the detector, then the classifier on a chip round each proposal, over a project or image files, and writes the `detections.json` GeoLabeller's Model Review opens; with a project, scores both against its labels. `--detector`, `--classifier`, `--project`, `--split`, `--gsd`, `--keep-rejected`, `--out` |
 
 ## Dependencies
@@ -1048,6 +1048,14 @@ be made (it is made first, and taken away again if the run stops). When the
 images that validate hold no label, `detect-train` chooses the threshold and
 the best epoch on the train images, and says so. `--tile 32` needs
 `--batch-size` 2 or more.
+
+On CUDA the three commands run their networks in mixed precision, with the
+losses and the scores in single precision; `--no-amp` turns it off. A
+ResNet-18 detector on tiles of 256 pixels trains 1.6 times as fast with it
+(72 batches of 16 in 1.4 s against 2.3 s on an RTX 4070), to the same recall
+and average precision. `detect-mine` cuts the chips while each image is in
+memory and keeps them in `<out>.chips.tmp` beside the dataset until its last
+step.
 
 On the tests' project - 12 RGB scenes of about 120 m square at 0.4 to 0.6 m a
 pixel, each with 9 objects of three classes and 4 unlabelled look-alikes -

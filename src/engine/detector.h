@@ -26,6 +26,9 @@ struct DetectorOptions {
   // the bytes are scaled to 0..1).
   bool imagenet_norm = false;
   std::string device = "auto";    // "auto", "cuda" or "cpu"
+  // Mixed precision (CUDA only): the network in half precision where that is
+  // safe, the losses and the scores in single.
+  bool amp = false;
   std::uint64_t seed = 0;         // the initial weights
 };
 
@@ -39,6 +42,7 @@ class Detector {
   Detector& operator=(Detector&&) noexcept;
 
   [[nodiscard]] const std::string& device() const noexcept;  // "cuda" or "cpu"
+  [[nodiscard]] bool amp() const noexcept;  // mixed precision asked for, and on CUDA
   // The width of the first convolution: 3 for one band (repeated) or three,
   // the band count otherwise.
   [[nodiscard]] std::int64_t in_channels() const noexcept;

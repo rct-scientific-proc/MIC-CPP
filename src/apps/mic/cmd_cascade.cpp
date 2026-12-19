@@ -147,6 +147,7 @@ void add_cascade_commands(CLI::App& app, CascadeCommands& c) {
       ->default_str("detector_<UTC time>");
   train->add_option("--device", t.device, "Where the network runs")
       ->check(CLI::IsMember(kDevices));
+  train->add_flag("--amp,!--no-amp", t.amp, "Train and validate in mixed precision (CUDA only)");
   train->add_flag("--progress,!--no-progress", t.progress, "Show a progress line on stderr");
   train->add_flag("--dry-run", t.dry_run,
                   "Read the project and its images, report the splits and the sizes, and stop");
@@ -179,6 +180,7 @@ void add_cascade_commands(CLI::App& app, CascadeCommands& c) {
   mine->add_option("--gsd", m.gsd, "Metres a pixel, for images the project gives no ground size");
   add_image_dirs(mine, m.image_dirs);
   mine->add_option("--device", m.device, "Where the network runs")->check(CLI::IsMember(kDevices));
+  mine->add_flag("--amp,!--no-amp", m.amp, "Run the detector in mixed precision (CUDA only)");
   mine->add_flag("--progress,!--no-progress", m.progress, "Show a progress line on stderr");
 
   // ---- detect -----------------------------------------------------------------------
@@ -222,7 +224,7 @@ void add_cascade_commands(CLI::App& app, CascadeCommands& c) {
   detect->add_option("--device", d.device, "Where the networks run")
       ->check(CLI::IsMember(kDevices));
   detect->add_flag("--amp,!--no-amp", d.amp,
-                   "Run the classifier in mixed precision (CUDA only)");
+                   "Run both networks in mixed precision (CUDA only)");
   detect->add_flag("--progress,!--no-progress", d.progress, "Show a progress line on stderr");
 }
 

@@ -48,7 +48,7 @@ struct DetectorMeta {
   // The split the file gives the image the project names `path`.
   [[nodiscard]] std::optional<Split> split_of(const std::string& path) const;
   // The network to build for these weights.
-  [[nodiscard]] engine::DetectorOptions network(const std::string& device) const;
+  [[nodiscard]] engine::DetectorOptions network(const std::string& device, bool amp) const;
 };
 
 struct DetectorFile {

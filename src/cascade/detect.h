@@ -31,7 +31,7 @@ struct DetectOptions {
   bool keep_rejected = false;       // write the proposals the classifier rejects too
   std::string out;                  // the detections.json written
   std::string device = "auto";
-  bool amp = true;                  // the classifier in mixed precision (CUDA only)
+  bool amp = true;                  // both networks in mixed precision (CUDA only)
   std::size_t batch_size = 64;
   bool progress = true;
   std::string creator;  // "mic 0.1.0"

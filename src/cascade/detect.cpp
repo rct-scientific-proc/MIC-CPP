@@ -160,7 +160,7 @@ DetectResult run_detect(const DetectOptions& o, std::ostream& log) {
   }
 
   // ---- the two networks ---------------------------------------------------------------
-  engine::Detector detector(meta.network(o.device));
+  engine::Detector detector(meta.network(o.device, o.amp));
   detector.load_state(file.model);
   const ckpt::Meta& cmeta = o.classifier.meta;
   engine::ScorerOptions scorer_options;
@@ -174,8 +174,9 @@ DetectResult run_detect(const DetectOptions& o, std::ostream& log) {
     thresholds.per_class = cmeta.class_thresholds;
   }
   const std::size_t classifier_classes = cmeta.classes.size();
-  log << std::format("detector: {} (epoch {}), proposals at {:.4f} and above, on {}\n",
-                     o.detector, meta.epoch, threshold, detector.device());
+  log << std::format("detector: {} (epoch {}), proposals at {:.4f} and above, on {}{}\n",
+                     o.detector, meta.epoch, threshold, detector.device(),
+                     detector.amp() ? ", mixed precision" : "");
   log << std::format("classifier: {} ({}, threshold {:.4f}{}), on {}\n", o.classifier_path,
                      cmeta.arch, cmeta.threshold, cmeta.per_class() ? " and per class" : "",
                      scorer.device());

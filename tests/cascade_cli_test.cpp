@@ -316,6 +316,13 @@ void check_pipeline(const fs::path& fixtures, const Json& cases, const fs::path&
                            "config.json"}) {
     expect(fs::exists(detector_dir / name), std::format("detect-train left no {}", name));
   }
+  // Mixed precision is asked for unless --no-amp says otherwise, and used on
+  // CUDA alone: this run is on the CPU.
+  expect(Json::parse(read_text(detector_dir / "config.json")).value("amp", false),
+         "config.json: mixed precision is asked for by default");
+  expect(contains(trained.out, "model: CenterNet on tiny") &&
+             !contains(trained.out, "mixed precision"),
+         "detect-train on the CPU: the model line, without mixed precision");
   expect(mic::test::split_lines(read_text(detector_dir / "metrics.csv")).size() == 61,
          "metrics.csv: a header and 60 epochs");
   // The splits: each image's, as the cases have them for 70,15,15 and seed 0.
@@ -624,7 +631,8 @@ void check_pipeline(const fs::path& fixtures, const Json& cases, const fs::path&
     write_text(broken_file, broken.dump(1));
     const fs::path out = scratch / "stopped" / "chips.h5";
     const Run refused = run_mic(args({"detect-mine", to_utf8(broken_file), "--detector", detector,
-                                      "--new-split", "test", "--out", to_utf8(out)}));
+                                      "--new-split", "test", "--no-amp", "--out",
+                                      to_utf8(out)}));
     expect_refusal("detect-mine with a file that is no image", refused, "not_an_image.tif");
     expect(!fs::exists(out.parent_path()),
            "detect-mine stopped at a file that is no image left its folder or files behind");

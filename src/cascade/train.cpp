@@ -215,6 +215,7 @@ std::string config_json(const TrainOptions& o) {
   j["augment"] = o.augment;
   j["gsd"] = o.gsd ? Json(*o.gsd) : Json(nullptr);
   j["device"] = o.device;
+  j["amp"] = o.amp;
   return j.dump(1);
 }
 
@@ -390,6 +391,7 @@ TrainResult run_detect_train(const TrainOptions& o, std::ostream& log) {
   network.bands = bands;
   network.imagenet_norm = imagenet_norm;
   network.device = o.device;
+  network.amp = o.amp;
   network.seed = o.seed;
   engine::Detector detector(network);
   if (weights) {
@@ -397,8 +399,9 @@ TrainResult run_detect_train(const TrainOptions& o, std::ostream& log) {
     log << std::format("  pretrained backbone: {}{}\n", weights_path,
                        imagenet_norm ? " (ImageNet normalisation)" : "");
   }
-  log << std::format("model: CenterNet on {}, {:.2f} M parameters, on {}\n", o.arch,
-                     static_cast<double>(detector.parameter_count()) / 1e6, detector.device());
+  log << std::format("model: CenterNet on {}, {:.2f} M parameters, on {}{}\n", o.arch,
+                     static_cast<double>(detector.parameter_count()) / 1e6, detector.device(),
+                     detector.amp() ? ", mixed precision" : "");
   detector.start_training(o.lr, o.weight_decay);
 
   // ---- the output ---------------------------------------------------------------------

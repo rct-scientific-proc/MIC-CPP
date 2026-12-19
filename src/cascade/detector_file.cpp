@@ -66,13 +66,14 @@ std::optional<Split> DetectorMeta::split_of(const std::string& path) const {
   return std::nullopt;
 }
 
-engine::DetectorOptions DetectorMeta::network(const std::string& device) const {
+engine::DetectorOptions DetectorMeta::network(const std::string& device, bool amp) const {
   engine::DetectorOptions options;
   options.arch = arch;
   options.classes = static_cast<std::int64_t>(classes.size());
   options.bands = bands;
   options.imagenet_norm = imagenet_norm;
   options.device = device;
+  options.amp = amp;
   return options;
 }
 

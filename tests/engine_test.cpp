@@ -1871,6 +1871,49 @@ void run_detector(const std::string& device) {
          std::format("after training, the object's cell scores highest of its tile ({:.3f}, "
                      "the highest {:.3f}){}",
                      learned.heat[hot_cell], hottest, on));
+
+  // ---- mixed precision ----
+  // Off CUDA it is not used, whatever is asked. On CUDA the same weights
+  // answer within a few thousandths of what they answer in single precision
+  // - and not the same to the bit, or the network did not run in half - and
+  // training brings the loss down as it does without.
+  {
+    engine::DetectorOptions mixed = options_of("tiny", 2, 3, 7);
+    mixed.amp = true;
+    engine::Detector half(mixed);
+    const bool cuda = device == "cuda";
+    expect(half.amp() == cuda && !detector.amp(),
+           "mixed precision is used on CUDA when asked for, and nowhere else" + on);
+    half.load_state(state);
+    const engine::Detector::Maps answered = half.run(image, 37, 50);
+    const double apart = std::max(max_abs_difference(answered.heat, maps.heat),
+                                  max_abs_difference(answered.offset, maps.offset));
+    expect(cuda ? apart > 0.0 && apart < 1e-2 : apart == 0.0,
+           std::format("mixed precision answers {:.2e} from single precision{}", apart, on));
+    expect(std::all_of(answered.heat.begin(), answered.heat.end(),
+                       [](float v) { return v > 0.0F && v < 1.0F; }),
+           "in mixed precision the heat is a sigmoid's" + on);
+
+    engine::DetectorOptions learning = options_of("tiny", 1, 3, 3);
+    learning.amp = true;
+    engine::Detector mixed_learner(learning);
+    mixed_learner.start_training(1e-2, 0.0);
+    const engine::Detector::Loss before =
+        mixed_learner.train_step(tiles, 2, size, heat, offset, centre, 2);
+    engine::Detector::Loss after = before;
+    for (int step = 0; step < 30; ++step) {
+      after = mixed_learner.train_step(tiles, 2, size, heat, offset, centre, 2);
+    }
+    expect(std::isfinite(after.heat) && std::isfinite(after.offset) &&
+               after.heat < 0.5 * before.heat && after.offset < before.offset,
+           std::format("in mixed precision thirty steps bring the loss down: heat {:.4f} -> "
+                       "{:.4f}, offset {:.4f} -> {:.4f}{}",
+                       before.heat, after.heat, before.offset, after.offset, on));
+    const engine::Detector::Maps taught = mixed_learner.run(
+        std::span(tiles).subspan(0, static_cast<std::size_t>(size * size * 3)), size, size);
+    expect(taught.heat[hot_cell] == *std::max_element(taught.heat.begin(), taught.heat.end()),
+           "in mixed precision the object's cell scores highest of its tile" + on);
+  }
 }
 
 int main(int argc, char** argv) {

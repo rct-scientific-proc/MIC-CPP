@@ -338,11 +338,11 @@ mic detect-train PROJECT --metres M --pixels P [options]
   --recall-target X  --floor X                (0.98 and 0.05)
   --max-proposals N                           (1000)
   --no-augment  --gsd METRES  --images DIR...
-  --out-dir DIR  --device auto|cpu|cuda  --no-progress  --dry-run
+  --out-dir DIR  --device auto|cpu|cuda  --no-amp  --no-progress  --dry-run
 
 mic detect-mine PROJECT --detector FILE --out FILE.h5
   --threshold X  --max-negatives N            (0.1 and 500)
-  --new-split train|validate|test  --gsd METRES  --images DIR...  --device ...
+  --new-split train|validate|test  --gsd METRES  --images DIR...  --device ...  --no-amp
 
 mic detect --detector FILE --classifier FILE|RUN_DIR (--project P [--split S] | IMAGE|DIR... --gsd METRES)
   --threshold X                               (the detector's)
@@ -350,6 +350,9 @@ mic detect --detector FILE --classifier FILE|RUN_DIR (--project P [--split S] | 
   --out-dir DIR                               (detections_<UTC time>)
   --batch-size N  --no-amp  --device ...  --no-progress
 ```
+
+On CUDA the networks run in mixed precision unless `--no-amp` is given: the
+convolutions in half precision, the losses and the scores in single.
 
 `detect-train` writes into its output folder (`detector_<UTC time>` unless
 `--out-dir`): `detector.h5` (the best epoch), `detector_last.h5`,
