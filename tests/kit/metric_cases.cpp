@@ -46,7 +46,7 @@ struct Shape {
   // Rounds every probability to a multiple of 1/quantize, which makes many
   // scores equal - the ties are the delicate part of a sweep. 0: no rounding.
   int quantize = 0;
-  std::vector<std::int32_t> present;  // the genuine labels drawn; empty: all
+  std::vector<std::int32_t> present = {};  // the genuine labels drawn; empty: all
 };
 
 // Softmax outputs with some signal for the true class: normal logits, the
@@ -115,7 +115,7 @@ struct Spec {
   std::string agg = "macro";
   double floor = 0.0;
   int min_count = 20;
-  std::optional<Weighting> weighting;
+  std::optional<Weighting> weighting = std::nullopt;
 };
 
 struct Case {

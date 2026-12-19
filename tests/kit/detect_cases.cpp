@@ -40,9 +40,9 @@ namespace {
 namespace oracle = oracle_detect;
 
 struct Case {
-  std::vector<std::string> classes;  // hard_negative last
+  std::vector<std::string> classes = {};  // hard_negative last
   double threshold = 0.5;
-  std::vector<double> per_class;     // empty: `threshold` for every class
+  std::vector<double> per_class = {};  // empty: `threshold` for every class
   int images = 0;
   std::array<int, 2> size{};         // each image is within 40 pixels of it
   std::array<int, 2> window{};
