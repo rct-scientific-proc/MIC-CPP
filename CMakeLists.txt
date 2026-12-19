@@ -299,7 +299,7 @@ if(MIC_BUILD_TESTS)
   # datasets - what they leave, that they learn, that a resumed run is the run
   # it continues.
   add_executable(mic_train_test tests/train_test.cpp)
-  target_link_libraries(mic_train_test PRIVATE mic_cli mic_train mic_ckpt mic_data
+  target_link_libraries(mic_train_test PRIVATE mic_cli mic_train mic_ckpt mic_data mic_kit
                                                nlohmann_json::nlohmann_json mic_warnings)
   add_test(NAME train COMMAND mic_train_test "${MIC_TEST_FIXTURES}")
 
