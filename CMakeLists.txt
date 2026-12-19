@@ -311,6 +311,10 @@ if(MIC_BUILD_TESTS)
   target_link_libraries(mic_search_test PRIVATE mic_cli mic_train
                                                 nlohmann_json::nlohmann_json mic_warnings)
   add_test(NAME search COMMAND mic_search_test "${MIC_TEST_FIXTURES}")
+  # Its trials train a network of 0.1 M parameters on a few hundred samples,
+  # which one torch thread does fastest - a pool of one per core spends more
+  # time waiting for itself, the more so beside other tests.
+  set_tests_properties(search PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=1")
   if(WIN32)
     set_tests_properties(make_fixtures fixtures evaluate infer optimize train search
                          PROPERTIES ENVIRONMENT_MODIFICATION

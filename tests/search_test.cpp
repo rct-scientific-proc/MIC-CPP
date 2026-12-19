@@ -2,9 +2,8 @@
 //
 //   mic_search_test DIR [SECTION]
 //
-// DIR holds the files of tests/make_fixtures.py and
-// tests/make_model_fixtures.py. With SECTION, only the sections whose name
-// contains it are run ("parts", "hook", "study", ...).
+// DIR holds what mic_make_fixtures writes. With SECTION, only the sections
+// whose name contains it are run ("parts", "hook", "study", ...).
 //
 //   parts     the space file: what it may say, how it reads back, and every
 //             refusal. Draws before any trial has scored: inside the range,
@@ -21,13 +20,16 @@
 //             complete, runs the epochs before exactly as a run left alone,
 //             leaves out classifier re-training, and writes no checkpoint to
 //             resume from when none is wanted.
-//   study     a study over two learning rates, one that learns the dataset
-//             and one that moves nothing, in an order that makes the rule
-//             stop a trial whichever way the two differ. Every draw is the
-//             sampler's for the study's own record, every stop the rule's for
-//             its own scores; the trial folders, logs, tables and the best
-//             trial are the ones the record names; only the best trial keeps
-//             its weights.
+//   study     a study with the options a model case of the fixtures was
+//             trained with, over two learning rates: the case's own, which
+//             learned its dataset, and one too small to learn anything - in an
+//             order that makes the rule stop a trial whichever way the two
+//             differ.
+//             Every draw is the sampler's for the study's own record, every
+//             stop the rule's for its own scores; a trial at the case's rate
+//             is the case's run, epoch by epoch; the trial folders, logs,
+//             tables and the best trial are the ones the record names; only
+//             the best trial keeps its weights.
 //   stops     a study over two settings that score apart from the first
 //             epoch on whatever the weights do, so that every stop is known
 //             beforehand: which trials are stopped and after which epoch,
@@ -50,9 +52,10 @@
 //             the space mic train would refuse among them; none leaves a
 //             folder. --dry-run checks the same and writes nothing.
 //
-// Everything trains on the CPU, where a run repeats exactly. The studies go
-// to DIR/search_out, a folder per section, which a section that found nothing
-// wrong removes again.
+// Everything trains the smallest network (--arch tiny, about 0.1 M
+// parameters) on the CPU, where a run repeats exactly, for a few epochs of a
+// small dataset. The studies go to DIR/search_out, a folder per section,
+// which a section that found nothing wrong removes again.
 #include "cli_support.h"
 
 #include "train/options.h"
@@ -744,15 +747,12 @@ struct Paths {
 // What every run in this file is given: the CPU, two reader threads, no
 // progress line.
 const std::vector<std::string> kCpu{"--no-progress", "--threads", "2", "--device", "cpu"};
-// The dataset that can be learned in a few epochs, at its stored size.
-const std::vector<std::string> kLearned =
-    with({"--no-pretrained", "--input-size", "native", "--batch-size", "32", "--target-recall",
-          "0.8", "--recall-agg", "macro"},
-         kCpu);
-// The smallest dataset: an epoch in under a second, nothing to learn.
+// The dataset of random pixels (u8_no_test_split.h5), on the smallest network
+// at the smallest input a network takes: an epoch in a fraction of a second,
+// nothing to learn.
 const std::vector<std::string> kTiny =
-    with({"--no-pretrained", "--input-size", "32", "--target-recall", "0.8", "--recall-agg",
-          "macro"},
+    with({"--arch", "tiny", "--no-pretrained", "--input-size", "32", "--target-recall", "0.8",
+          "--recall-agg", "macro"},
          kCpu);
 
 std::string tail(const std::string& text, std::size_t length = 400) {
@@ -901,6 +901,24 @@ std::vector<double> scores_in(const fs::path& run_dir) {
                                      std::stod(rows[i].at(specificity))));
   }
   return scores;
+}
+
+// Each epoch's operating point, from a run's metrics.csv: whether the target
+// was met, the recall and the specificity, as the file has them. Shares of
+// samples, they do not hang on the order a sum was taken in - unlike the loss
+// or the threshold, which do in their last digit when torch runs on another
+// number of threads.
+std::vector<std::string> operating_points(const fs::path& run_dir) {
+  const auto rows = read_csv(run_dir / "metrics.csv");
+  const std::size_t met = column_of(rows.at(0), "target_met");
+  const std::size_t recall = column_of(rows.at(0), "recall");
+  const std::size_t specificity = column_of(rows.at(0), "specificity");
+  std::vector<std::string> points;
+  for (std::size_t i = 1; i < rows.size(); ++i) {
+    points.push_back(std::format("target met {}, recall {}, specificity {}", rows[i].at(met),
+                                 rows[i].at(recall), rows[i].at(specificity)));
+  }
+  return points;
 }
 
 // ---- a study's record -------------------------------------------------------------
@@ -1268,6 +1286,7 @@ Followed follow(const Paths& paths, const fs::path& dir, int epochs, int crt_epo
   train::Options options;
   options.h5 = paths.file("u8_no_test_split.h5");
   options.out_dir = to_utf8(dir);
+  options.arch = "tiny";
   options.no_pretrained = true;
   options.input_size = "32";
   options.epochs = epochs;
@@ -1278,8 +1297,8 @@ Followed follow(const Paths& paths, const fs::path& dir, int epochs, int crt_epo
   options.target_recall = 0.8;
   options.recall_agg = "macro";
   options.crt_epochs = crt_epochs;
-  train::resolve(options, {"epochs", "batch_size", "input_size", "target_recall", "recall_agg",
-                           "crt_epochs"});
+  train::resolve(options, {"arch", "epochs", "batch_size", "input_size", "target_recall",
+                           "recall_agg", "crt_epochs"});
   const std::string config = train::dump_config(train::option_specs(options));
 
   Followed followed;
@@ -1398,14 +1417,42 @@ void check_study(const Paths& paths) {
   const fs::path out = paths.dir("study");
   fs::create_directories(out);
   const fs::path dir = out / "two rates";  // a blank in the path
-  const std::string h5 = paths.file("model_rgb8_native.h5");
 
-  // A rate that learns the dataset and one that moves nothing. Six epochs:
-  // with four, whether the target is met by the last of them hangs on the
-  // file's random numbers; with six it is met from the third epoch on, in
-  // two files written from different ones.
+  // The run that learns: the first model case of the fixtures trained by the
+  // smallest network at its dataset's own size. Every trial is given the
+  // options it was trained with (its config.json, beneath the command line),
+  // so a trial at its rate is that run again - which met its recall target,
+  // as its result.json says - and its epochs are the run's.
+  const Json cases = read_json(paths.fixtures / "model_cases.json").at("cases");
+  const auto learner = std::find_if(cases.begin(), cases.end(), [](const Json& c) {
+    return c.at("arch") == "tiny" &&
+           c.at("input_size") == Json::array({c.at("height"), c.at("width")});
+  });
+  check(learner != cases.end(), label + ": model_cases.json has a case of --arch tiny trained at "
+                                        "its stored size");
+  if (learner == cases.end()) {
+    return;
+  }
+  const std::string h5 = paths.file(learner->at("dataset").get<std::string>());
+  const fs::path case_run =
+      paths.fixtures / mic::util::to_path(learner->at("run").get<std::string>());
+  const fs::path case_config = case_run / "config.json";
+  const Json trained = read_json(case_config);
+  const Json case_result = read_json(case_run / "result.json");
+  const std::string about_case = std::format("the model case {}", learner->at("name").dump());
+  // A trial can be stopped past its warm-up epoch and before its last.
+  const int epochs_each = trained.at("epochs").get<int>();
+  check(epochs_each >= 3, std::format("{}: {} ran {} epochs; a stop needs three", label,
+                                      about_case, epochs_each));
+  check(case_result.at("target_met") == true,
+        std::format("{}: {} met its recall target", label, about_case));
+
+  // Its rate, and one too small to learn anything in a few epochs.
+  const Json learns = trained.at("lr");
+  const Json still = 1e-7;
   const fs::path space_file = out / "space.json";
-  write_text(space_file, R"({"lr": {"type": "categorical", "choices": [0.004, 1e-7]}})");
+  write_text(space_file,
+             Json{{"lr", {{"type", "categorical"}, {"choices", {learns, still}}}}}.dump());
   const train::Space space = train::parse_space(read_text(space_file));
   // The order slow, fast, fast, slow, slow, fast. Two trials are needed
   // before one is stopped. If the fast rate is ahead at any epoch past the
@@ -1413,13 +1460,12 @@ void check_study(const Paths& paths) {
   // their median and is stopped; if the slow rate is, the third is.
   const std::vector<train::Point> order{{1.0}, {0.0}, {0.0}, {1.0}, {1.0}, {0.0}};
   const std::uint64_t seed = seed_drawing(space, order);
-  constexpr int kEpochs = 6;
 
   const std::vector<std::string> arguments =
-      with({h5, "--out-dir", to_utf8(dir), "--space", to_utf8(space_file), "--trials", "6",
-            "--search-seed", std::to_string(seed), "--startup-trials", "100", "--prune-warmup",
-            "1", "--prune-startup", "2", "--epochs", std::to_string(kEpochs)},
-           kLearned);
+      with({h5, "--config", to_utf8(case_config), "--out-dir", to_utf8(dir), "--space",
+            to_utf8(space_file), "--trials", "6", "--search-seed", std::to_string(seed),
+            "--startup-trials", "100", "--prune-warmup", "1", "--prune-startup", "2"},
+           kCpu);
   const Run done = search_run(label, arguments);
   if (done.code != 0) {
     return;
@@ -1433,7 +1479,7 @@ void check_study(const Paths& paths) {
   // ---- the draws and the stops, from the study's own record
   expect_drawn(label, space, trials, seed, 100);
   for (std::size_t i = 0; i < order.size(); ++i) {
-    check(trials[i].at("params").at("lr") == (order[i][0] == 0.0 ? 0.004 : 1e-7),
+    check(trials[i].at("params").at("lr") == (order[i][0] == 0.0 ? learns : still),
           std::format("{}: trial {} has the rate the test planned", label, i));
   }
   const auto best_by = [](const Json& trial, std::size_t epochs) {
@@ -1443,12 +1489,12 @@ void check_study(const Paths& paths) {
   };
   // The first two trials are never stopped: they show both rates in full.
   bool differ = false;
-  for (std::size_t epochs = 2; epochs <= static_cast<std::size_t>(kEpochs); ++epochs) {
-    differ = differ || best_by(trials[0], epochs) != best_by(trials[1], epochs);
+  for (std::size_t upto = 2; upto < static_cast<std::size_t>(epochs_each); ++upto) {
+    differ = differ || best_by(trials[0], upto) != best_by(trials[1], upto);
   }
-  check(differ, label + ": the two rates score differently at some epoch past the first, so the "
-                        "rule has a trial to stop");
-  const int stopped = expect_stops(label, trials, kEpochs, 1, 2);
+  check(differ, label + ": the two rates score differently at some epoch past the first and "
+                        "before the last, so the rule has a trial to stop");
+  const int stopped = expect_stops(label, trials, epochs_each, 1, 2);
   check(stopped >= 1, label + ": at least one trial was stopped");
   check(trials[0].at("state") == "complete" && trials[1].at("state") == "complete",
         label + ": the first two trials run to their end, whatever they score");
@@ -1457,13 +1503,42 @@ void check_study(const Paths& paths) {
           std::format("{}: trial {} was given its warm-up epoch and one more", label,
                       trial.at("number").dump()));
   }
-  check(study.at("options").at("epochs") == kEpochs &&
-            study.at("options").at("target_recall") == 0.8,
-        label + ": the shared options are the command line's");
+  check(study.at("options").at("epochs") == trained.at("epochs") &&
+            study.at("options").at("target_recall") == trained.at("target_recall") &&
+            study.at("options").at("seed") == trained.at("seed") &&
+            study.at("options").at("arch") == "tiny",
+        label + ": the shared options are the config file's");
+
+  // ---- a trial at the case's rate is the case's run again
+  const std::vector<std::string> case_points = operating_points(case_run);
+  for (const Json& trial : trials) {
+    if (trial.at("params").at("lr") != learns) {
+      continue;
+    }
+    const int number = trial.at("number").get<int>();
+    const std::string who = std::format("{}: trial {}", label, number);
+    const std::vector<std::string> points = operating_points(dir / trial_name(number));
+    for (std::size_t e = 0; e < points.size(); ++e) {
+      const std::string was = e < case_points.size() ? case_points[e] : "no such epoch";
+      check(points[e] == was, std::format("{}: epoch {} has {}; in {} it had {}", who, e,
+                                          points[e], about_case, was));
+    }
+    if (trial.at("state") == "complete") {
+      check(trial.at("best_epoch") == case_result.at("best_epoch") &&
+                trial.at("target_met") == case_result.at("target_met") &&
+                about(trial.at("recall").get<double>(), case_result.at("recall").get<double>(),
+                      1e-9) &&
+                about(trial.at("specificity").get<double>(),
+                      case_result.at("specificity").get<double>(), 1e-9),
+            std::format("{} ends as {} did: best epoch {}, recall {}, specificity {}", who,
+                        about_case, case_result.at("best_epoch").dump(),
+                        case_result.at("recall").dump(), case_result.at("specificity").dump()));
+    }
+  }
 
   // ---- the search finds the rate that learns
   const std::optional<int> best = best_trial_of(trials);
-  check(best && trials[static_cast<std::size_t>(*best)].at("params").at("lr") == 0.004 &&
+  check(best && trials[static_cast<std::size_t>(*best)].at("params").at("lr") == learns &&
             trials[static_cast<std::size_t>(*best)].at("target_met") == true,
         label + ": the best trial has the rate that learns, and met the recall target");
   // It was not the first trial, so an earlier best gave up its weights.
@@ -1474,7 +1549,8 @@ void check_study(const Paths& paths) {
   check(!lines.empty() &&
             lines[0] == std::format("search: 6 trials over 1 option, in {}", to_utf8(dir)),
         label + ": the first line: " + (lines.empty() ? "" : lines[0]));
-  check(contains(done.out, "\n  lr  0.004 | 1e-07\n"), label + ": the space is listed");
+  check(contains(done.out, std::format("\n  lr  {} | {}\n", learns.dump(), still.dump())),
+        label + ": the space is listed");
   check(contains(done.out, "the first 100 trials are drawn at random") &&
             contains(done.out, "a trial is stopped when, past its first 1 epoch, its best score is "
                                "below the median of 2 or more earlier trials at the same epoch"),
@@ -1487,8 +1563,8 @@ void check_study(const Paths& paths) {
     epochs_total += epochs;
     check(contains(done.out, std::format("\ntrial {:03d}: lr {}\n", number,
                                          order[static_cast<std::size_t>(number)][0] == 0.0
-                                             ? "0.004"
-                                             : "1e-07")),
+                                             ? learns.dump()
+                                             : still.dump())),
           std::format("{}: trial {} is announced with its point", label, number));
     if (trial.at("state") == "pruned") {
       check(contains(done.out,
@@ -1513,7 +1589,7 @@ void check_study(const Paths& paths) {
   if (best) {
     const std::string name = trial_name(*best);
     check(contains(done.out, std::format("\nbest: trial {:03d}, score ", *best)) &&
-              contains(done.out, "\n  lr 0.004\n") &&
+              contains(done.out, "\n  lr " + learns.dump() + "\n") &&
               contains(done.out, "\n  its checkpoint: " + to_utf8(dir / name / "best_e")) &&
               contains(repeat_command(dir, *best), "\"") &&
               contains(done.out, "\n  to train it again: " + repeat_command(dir, *best) + "\n"),
@@ -1542,9 +1618,12 @@ void check_stops(const Paths& paths) {
   const std::string h5 = paths.file("u8_no_test_split.h5");
 
   // With a threshold floor of 0.99 an untrained network accepts nothing: its
-  // recall is 0 and it scores -1. Without the floor it gives one class of
-  // three its samples and scores -2/3. A learning rate too small to move a
-  // weight keeps both there, so "low" is ahead of "high" at every epoch. The
+  // recall is 0 and it scores -1. Without the floor it accepts everything,
+  // and its recall is the share of each class it happens to call by its name
+  // - above 0, as it calls every sample some class. A learning rate too small
+  // to move a weight keeps both there, so "low" is ahead of "high" at every
+  // epoch; and as every trial starts from the same weights and sees the data
+  // in the same order, the trials of a floor score alike, epoch by epoch. The
   // weight decay changes nothing; it is there for the sampler to draw.
   const fs::path space_file = out / "space.json";
   write_text(space_file, R"({
@@ -1565,17 +1644,19 @@ void check_stops(const Paths& paths) {
   {
     const fs::path dir = out / "six";
     // The fourth and the fifth will be stopped. What the study then holds is
-    // known beforehand - the points are the draws at random, the scores
-    // follow from the floors - and so is the seventh trial's point, drawn
-    // from all six or from the four that ran to their end. The seed is one
-    // for which the two differ, so that the study shows which it was.
+    // known beforehand - the points are the draws at random, the order of
+    // the scores follows from the floors - and so is the seventh trial's
+    // point, drawn from all six or from the four that ran to their end. The
+    // seed is one for which the two differ, so that the study shows which it
+    // was. The sampler goes by which trials score best, not by how much, so
+    // 0 stands in for the low floor's score here: like it, above -1.
     const std::vector<double> floors{kHigh, kLow, kLow, kHigh, kHigh, kHigh};
     const auto foreseen = [&](std::uint64_t seed, bool ended_only) {
       std::vector<train::Observation> history;
       for (std::size_t i = 0; i < floors.size(); ++i) {
         if (!ended_only || (i != 3 && i != 4)) {
           history.push_back({train::suggest(space, {}, seed, static_cast<int>(i), {1000, 24}),
-                             floors[i] == kLow ? -2.0 / 3.0 : -1.0});
+                             floors[i] == kLow ? 0.0 : -1.0});
         }
       }
       return history;
@@ -1615,20 +1696,22 @@ void check_stops(const Paths& paths) {
     struct Outcome {
       const char* state;
       int epochs;
-      double value;
     };
-    const std::vector<Outcome> outcomes{{"complete", 3, -1.0},       {"complete", 3, -2.0 / 3.0},
-                                        {"complete", 3, -2.0 / 3.0}, {"pruned", 2, -1.0},
-                                        {"pruned", 2, -1.0},         {"complete", 3, -1.0}};
+    const std::vector<Outcome> outcomes{{"complete", 3}, {"complete", 3}, {"complete", 3},
+                                        {"pruned", 2},   {"pruned", 2},   {"complete", 3}};
+    // The low floor's score: that of its first trial, which the others match.
+    const Json low = trials[1].at("value");
+    check(low.is_number() && low.get<double>() > -1.0,
+          std::format("{}: without the floor the network recalls something: {}", label,
+                      low.dump()));
     for (std::size_t i = 0; i < outcomes.size(); ++i) {
+      const Json value = floors[i] == kLow ? low : Json(-1.0);
       check(trials[i].at("state") == outcomes[i].state &&
-                trials[i].at("epochs") == outcomes[i].epochs &&
-                about(trials[i].at("value").get<double>(), outcomes[i].value, 1e-9),
-            std::format("{}: trial {} is {} after {} epochs with {}, expected {} after {} with "
-                        "{:.4f}",
+                trials[i].at("epochs") == outcomes[i].epochs && trials[i].at("value") == value,
+            std::format("{}: trial {} is {} after {} epochs with {}, expected {} after {} with {}",
                         label, i, trials[i].at("state").dump(), trials[i].at("epochs").dump(),
                         trials[i].at("value").dump(), outcomes[i].state, outcomes[i].epochs,
-                        outcomes[i].value));
+                        value.dump()));
     }
     check(expect_stops(label, trials, 3, 1, 2) == 2, label + ": two trials were stopped");
     check(best_trial_of(trials) == 1, label + ": the best trial is the first of the low floor");
@@ -1982,9 +2065,9 @@ void check_options(const Paths& paths) {
   // sets and one nothing else sets.
   Json config = {{"h5", h5},           {"epochs", 1},          {"focal_gamma", 9.0},
                  {"recall_first", 2},  {"momentum", 0.5},      {"lr", 0.5},
-                 {"input_size", 32},   {"no_pretrained", true}, {"target_recall", 0.8},
-                 {"recall_agg", "macro"}, {"device", "cpu"},   {"threads", 2},
-                 {"no_progress", true}};
+                 {"arch", "tiny"},     {"input_size", 32},     {"no_pretrained", true},
+                 {"target_recall", 0.8}, {"recall_agg", "macro"}, {"device", "cpu"},
+                 {"threads", 2},       {"no_progress", true}};
   const fs::path config_file = out / "config.json";
   write_text(config_file, config.dump(2));
 
