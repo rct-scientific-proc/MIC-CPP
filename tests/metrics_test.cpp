@@ -1,12 +1,21 @@
-// The metrics library against metrics.py.
+// The metrics library against the kit's oracle.
 //
 //   mic_metrics_test <fixtures>/metrics_cases.h5
 //
-// cpp/tests/make_model_fixtures.py wrote the file: probabilities and labels -
-// random, tied, weighted, with populations missing - and beside each what the
-// Python functions answer. Decisions (the cut chosen, counts, predictions)
-// must match exactly; fractions to rounding error; the ROC area and the
-// calibration means to single precision, which is what Python computes them in.
+// mic_make_fixtures wrote the file (tests/kit/metric_cases.cpp):
+// probabilities and labels - random, tied, weighted, with populations
+// missing - and beside each what tests/kit/oracle_metrics.h answers, by trying
+// every cut and comparing every pair where mic sorts.
+//
+// Decisions - the cut chosen and its threshold, the confidence weights,
+// counts, predictions, bins - must match exactly: both sides form a threshold
+// as the same halfway point of two single-precision scores in double
+// precision, and a weight as the same double rounded to single precision.
+// Fractions - recalls, specificity, ROC areas, calibration means - may differ
+// by kFraction: every sum behind them is exact in double on both sides
+// (counts, and weights and scores, which are single-precision numbers of a
+// few magnitudes), so only the rounding of the last division or two can
+// differ.
 #include "h5/h5.h"
 #include "metrics/metrics.h"
 
@@ -27,6 +36,12 @@ namespace {
 using Json = nlohmann::json;
 namespace h5 = mic::h5;
 namespace metrics = mic::metrics;
+
+// How far a fraction may stray from the oracle's (see the top of the file):
+// a few units in the last place - the sweep's specificity, 1 - accepted / n
+// in mic, is rejected / n in the oracle - and far below the 2e-7 that a
+// single tied pair moves the largest case's ROC area by.
+constexpr double kFraction = 1e-12;
 
 int failures = 0;
 int checks = 0;
@@ -74,7 +89,7 @@ void expect_recalls(const std::vector<metrics::ClassRecall>& got, const Json& wa
       expect(false, std::format("{}: class {} is not expected", what, key));
       continue;
     }
-    expect_close(entry.recall, want[key], 1e-9, what + " class " + key);
+    expect_close(entry.recall, want[key], kFraction, what + " class " + key);
   }
 }
 
@@ -91,10 +106,10 @@ void expect_counts(const std::vector<std::int64_t>& got, const Json& want,
 
 void expect_point(const metrics::OperatingPoint& got, const Json& want,
                   const std::string& what) {
-  expect_close(got.recall, want["recall"], 1e-9, what + " recall");
+  expect_close(got.recall, want["recall"], kFraction, what + " recall");
   expect_recalls(got.per_class_recall, want["per_class_recall"], what + " per-class recall");
-  expect_close(got.specificity, want["specificity"], 1e-12, what + " specificity");
-  expect_close(got.tpr, want["tpr"], 1e-12, what + " tpr");
+  expect_close(got.specificity, want["specificity"], kFraction, what + " specificity");
+  expect_close(got.tpr, want["tpr"], kFraction, what + " tpr");
   expect_counts(got.accepted_counts, want["accepted_counts"], what + " accepted");
   expect(got.recall_weighted == want["recall_weighted"].get<bool>(), what + " recall_weighted");
 }
@@ -128,7 +143,7 @@ void run_case(hid_t file, const std::string& name) {
     const std::vector<double> want = read<double>(group.get(), "weights", H5T_NATIVE_DOUBLE);
     expect(weights.size() == want.size(), name + ": number of weights");
     for (std::size_t i = 0; i < weights.size() && i < want.size(); ++i) {
-      if (std::abs(weights[i] - want[i]) > 1e-6) {
+      if (weights[i] != want[i]) {
         expect(false, std::format("{}: weight {} is {}, expected {}", name, i, weights[i],
                                   want[i]));
         break;
@@ -150,12 +165,12 @@ void run_case(hid_t file, const std::string& name) {
     const Json& want = expected["sweep"];
     const metrics::Sweep got = metrics::sweep_threshold(probs, labels, target, agg, floor, weights);
     const std::string what = name + ": sweep";
-    expect_close(got.threshold, want["threshold"], 1e-12, what + " threshold");
+    expect_close(got.threshold, want["threshold"], 0.0, what + " threshold");
     expect(got.target_met == want["target_met"].get<bool>(), what + " target_met");
-    expect_close(got.recall, want["recall"], 1e-9, what + " recall");
+    expect_close(got.recall, want["recall"], kFraction, what + " recall");
     expect_recalls(got.per_class_recall, want["per_class_recall"], what + " per-class recall");
-    expect_close(got.specificity, want["specificity"], 1e-12, what + " specificity");
-    expect_close(got.max_recall, want["max_recall"], 1e-9, what + " max_recall");
+    expect_close(got.specificity, want["specificity"], kFraction, what + " specificity");
+    expect_close(got.max_recall, want["max_recall"], kFraction, what + " max_recall");
     expect_counts(got.predicted_counts, want["predicted_counts"], what + " predicted");
     expect_counts(got.accepted_counts, want["accepted_counts"], what + " accepted");
     expect_close(got.min_threshold, want["min_threshold"], 0.0, what + " min_threshold");
@@ -176,19 +191,19 @@ void run_case(hid_t file, const std::string& name) {
     const metrics::ClassSweep got =
         metrics::sweep_class_thresholds(probs, labels, target, agg, floor, min_count, weights);
     const std::string what = name + ": class sweep";
-    expect_close(got.threshold, want["threshold"], 1e-12, what + " global threshold");
+    expect_close(got.threshold, want["threshold"], 0.0, what + " global threshold");
     expect(got.class_thresholds.size() == want["class_thresholds"].size(),
            what + " number of thresholds");
     for (std::size_t c = 0; c < got.class_thresholds.size(); ++c) {
-      expect_close(got.class_thresholds[c], want["class_thresholds"][std::to_string(c)], 1e-12,
+      expect_close(got.class_thresholds[c], want["class_thresholds"][std::to_string(c)], 0.0,
                    std::format("{} threshold of class {}", what, c));
     }
     expect(got.target_met == want["target_met"].get<bool>(), what + " target_met");
-    expect_close(got.recall, want["recall"], 1e-9, what + " recall");
+    expect_close(got.recall, want["recall"], kFraction, what + " recall");
     expect_recalls(got.per_class_recall, want["per_class_recall"], what + " per-class recall");
-    expect_close(got.specificity, want["specificity"], 1e-12, what + " specificity");
-    expect_close(got.tpr, want["tpr"], 1e-12, what + " tpr");
-    expect_close(got.max_recall, want["max_recall"], 1e-9, what + " max_recall");
+    expect_close(got.specificity, want["specificity"], kFraction, what + " specificity");
+    expect_close(got.tpr, want["tpr"], kFraction, what + " tpr");
+    expect_close(got.max_recall, want["max_recall"], kFraction, what + " max_recall");
     expect_counts(got.predicted_counts, want["predicted_counts"], what + " predicted");
     expect_counts(got.accepted_counts, want["accepted_counts"], what + " accepted");
     expect(Json(got.fallback_classes) == want["fallback_classes"], what + " fallback classes");
@@ -229,12 +244,12 @@ void run_case(hid_t file, const std::string& name) {
   const Json& want_calibration = expected["calibration"];
   expect(Json(calibration.bins) == want_calibration["bins"], name + ": calibration bins");
   expect(Json(calibration.counts) == want_calibration["counts"], name + ": calibration counts");
-  expect_close(calibration.ece, want_calibration["ece"], 1e-5, name + ": ECE");
+  expect_close(calibration.ece, want_calibration["ece"], kFraction, name + ": ECE");
   for (std::size_t b = 0;
        b < calibration.bins.size() && b < want_calibration["mean_pred"].size(); ++b) {
-    expect_close(calibration.mean_pred[b], want_calibration["mean_pred"][b], 1e-5,
+    expect_close(calibration.mean_pred[b], want_calibration["mean_pred"][b], kFraction,
                  std::format("{}: mean score of bin {}", name, calibration.bins[b]));
-    expect_close(calibration.frac_genuine[b], want_calibration["frac_genuine"][b], 1e-12,
+    expect_close(calibration.frac_genuine[b], want_calibration["frac_genuine"][b], kFraction,
                  std::format("{}: genuine fraction of bin {}", name, calibration.bins[b]));
   }
 
@@ -245,7 +260,7 @@ void run_case(hid_t file, const std::string& name) {
     } else {
       expect(got.has_value(), what + ": expected a value");
       if (got) {
-        expect_close(*got, want, 2e-6, what);
+        expect_close(*got, want, kFraction, what);
       }
     }
   };
@@ -265,7 +280,7 @@ void run_case(hid_t file, const std::string& name) {
                  rows[i].n == want[i]["n"].get<std::int64_t>() &&
                  rows[i].recalled == want[i]["recalled"].get<std::int64_t>(),
              std::format("{}: counts at rating {}", name, rows[i].rating));
-      expect_close(rows[i].recall, want[i]["recall"], 1e-12,
+      expect_close(rows[i].recall, want[i]["recall"], kFraction,
                    std::format("{}: recall at rating {}", name, rows[i].rating));
     }
   }
@@ -361,7 +376,7 @@ int main(int argc, char** argv) {
       }
     }
     if (failures == 0) {
-      std::cout << std::format("metrics agree with metrics.py: {} cases, {} checks\n",
+      std::cout << std::format("metrics agree with the oracle: {} cases, {} checks\n",
                                cases.size(), checks);
     } else {
       std::cout << std::format("{} of {} checks failed\n", failures, checks);
