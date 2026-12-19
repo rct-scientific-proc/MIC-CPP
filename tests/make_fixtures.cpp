@@ -34,6 +34,7 @@ struct Group {
 const std::vector<Group>& groups() {
   static const std::vector<Group> all = {
       {"datasets", [](const fs::path& out) { return mic::kit::write_dataset_fixtures(out, 0); }},
+      {"detect", [](const fs::path& out) { return mic::kit::write_detect_fixtures(out, 0); }},
   };
   return all;
 }

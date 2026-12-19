@@ -65,5 +65,6 @@ float from_half(std::uint16_t bits);
 // ---- the groups of fixtures ---------------------------------------------------------
 // Each writes its files into `out` and returns one line saying what it wrote.
 std::string write_dataset_fixtures(const fs::path& out, std::uint64_t seed);
+std::string write_detect_fixtures(const fs::path& out, std::uint64_t seed);
 
 }  // namespace mic::kit

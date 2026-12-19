@@ -187,9 +187,11 @@ if(MIC_BUILD_TESTS)
   # are checked against. It shares no code with mic but the HDF5 handles.
   add_library(mic_kit STATIC
     tests/kit/datasets.cpp
+    tests/kit/detect_cases.cpp
     tests/kit/h5w.cpp
     tests/kit/kit.cpp
     tests/kit/lzf.cpp
+    tests/kit/oracle_detect.cpp
     tests/kit/snippets.cpp
   )
   target_include_directories(mic_kit PUBLIC src tests)
