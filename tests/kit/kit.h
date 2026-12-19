@@ -68,5 +68,6 @@ std::string write_dataset_fixtures(const fs::path& out, std::uint64_t seed);
 std::string write_metric_fixtures(const fs::path& out, std::uint64_t seed);
 std::string write_detect_fixtures(const fs::path& out, std::uint64_t seed);
 std::string write_image_fixtures(const fs::path& out, std::uint64_t seed);
+std::string write_preprocess_fixtures(const fs::path& out, std::uint64_t seed);
 
 }  // namespace mic::kit

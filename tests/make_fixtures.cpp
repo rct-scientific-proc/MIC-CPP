@@ -42,6 +42,8 @@ const std::vector<Group>& groups() {
       {"train", [](const fs::path& out) { return mic::kit::write_train_fixtures(out, 3); }},
       {"torch", [](const fs::path& out) { return mic::kit::write_torch_fixtures(out, 5); }},
       {"models", [](const fs::path& out) { return mic::kit::write_model_fixtures(out, 0); }},
+      {"preprocess",
+       [](const fs::path& out) { return mic::kit::write_preprocess_fixtures(out, 0); }},
   };
   return all;
 }

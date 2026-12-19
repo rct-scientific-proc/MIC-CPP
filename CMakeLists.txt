@@ -198,6 +198,8 @@ if(MIC_BUILD_TESTS)
     tests/kit/oracle_detect.cpp
     tests/kit/oracle_image.cpp
     tests/kit/oracle_metrics.cpp
+    tests/kit/oracle_resize.cpp
+    tests/kit/preprocess_cases.cpp
     tests/kit/scene_files.cpp
     tests/kit/snippets.cpp
   )
