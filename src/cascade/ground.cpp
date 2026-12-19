@@ -3,21 +3,16 @@
 #include "cascade/match.h"
 #include "engine/resize.h"
 #include "image/image.h"
+#include "util/read_ahead.h"
 
-#include <algorithm>
 #include <cmath>
-#include <condition_variable>
 #include <cstddef>
-#include <exception>
 #include <format>
 #include <limits>
 #include <map>
-#include <mutex>
 #include <utility>
 #include <span>
 #include <stdexcept>
-#include <system_error>
-#include <thread>
 
 namespace mic::cascade {
 
@@ -72,47 +67,7 @@ GroundImage load_ground_image(const ProjectImage& image, double metres, std::int
 
 struct GroundImageLoader::Impl {
   std::vector<const ProjectImage*> images;
-  double metres = 0.0;
-  std::int64_t pixels = 0;
-  std::optional<double> gsd;
-
-  std::mutex mutex;
-  std::condition_variable changed;  // an image is read, one is handed out, or the loader stops
-  std::size_t claimed = 0;          // images a thread has taken to read
-  std::size_t handed = 0;           // images handed out
-  std::size_t ahead = 1;            // how many may be taken and not yet handed out
-  bool stopping = false;
-  struct Slot {
-    bool ready = false;
-    std::optional<GroundImage> image;
-    std::exception_ptr error;
-  };
-  std::vector<Slot> slots;
-  std::vector<std::thread> threads;
-
-  void work() {
-    std::unique_lock lock(mutex);
-    for (;;) {
-      changed.wait(lock, [&] {
-        return stopping || claimed == images.size() || claimed < handed + ahead;
-      });
-      if (stopping || claimed == images.size()) {
-        return;
-      }
-      const std::size_t i = claimed++;
-      lock.unlock();
-      Slot read;
-      try {
-        read.image = load_ground_image(*images[i], metres, pixels, gsd);
-      } catch (...) {
-        read.error = std::current_exception();
-      }
-      read.ready = true;
-      lock.lock();
-      slots[i] = std::move(read);
-      changed.notify_all();
-    }
-  }
+  std::optional<util::ReadAhead<GroundImage>> ahead;
 };
 
 GroundImageLoader::GroundImageLoader(std::vector<const ProjectImage*> images, double metres,
@@ -121,64 +76,17 @@ GroundImageLoader::GroundImageLoader(std::vector<const ProjectImage*> images, do
     : impl_(std::make_unique<Impl>()) {
   Impl& s = *impl_;
   s.images = std::move(images);
-  s.metres = metres;
-  s.pixels = pixels;
-  s.gsd = gsd;
-  s.slots.resize(s.images.size());
-  if (threads == 0) {
-    threads = std::clamp<std::size_t>(std::thread::hardware_concurrency(), 1, 4);
-  }
-  threads = std::min(threads, s.images.size());
-  s.ahead = std::max<std::size_t>(threads, 1);
-  try {
-    for (std::size_t t = 0; t < threads; ++t) {
-      s.threads.emplace_back([&s] { s.work(); });
-    }
-  } catch (const std::system_error&) {
-    // A thread that could not be started: the ones that were do the
-    // reading, and with none next() reads each image itself.
-  }
+  s.ahead.emplace(
+      s.images.size(),
+      [&s, metres, pixels, gsd](std::size_t i) {
+        return load_ground_image(*s.images[i], metres, pixels, gsd);
+      },
+      threads);
 }
 
-GroundImageLoader::~GroundImageLoader() {
-  Impl& s = *impl_;
-  {
-    const std::scoped_lock lock(s.mutex);
-    s.stopping = true;
-  }
-  s.changed.notify_all();
-  for (std::thread& thread : s.threads) {
-    thread.join();
-  }
-}
+GroundImageLoader::~GroundImageLoader() = default;
 
-GroundImage GroundImageLoader::next() {
-  Impl& s = *impl_;
-  std::unique_lock lock(s.mutex);
-  if (s.handed == s.images.size()) {
-    throw std::logic_error("GroundImageLoader::next: past the last image");
-  }
-  const std::size_t i = s.handed;
-  if (s.threads.empty() && s.claimed == i) {
-    // No thread to read it: read here.
-    ++s.claimed;
-    lock.unlock();
-    GroundImage image = load_ground_image(*s.images[i], s.metres, s.pixels, s.gsd);
-    lock.lock();
-    ++s.handed;
-    return image;
-  }
-  s.changed.wait(lock, [&] { return s.slots[i].ready; });
-  Impl::Slot slot = std::move(s.slots[i]);
-  s.slots[i] = Impl::Slot{};
-  ++s.handed;
-  s.changed.notify_all();
-  lock.unlock();
-  if (slot.error) {
-    std::rethrow_exception(slot.error);
-  }
-  return std::move(*slot.image);
-}
+GroundImage GroundImageLoader::next() { return impl_->ahead->next(); }
 
 std::vector<Proposal> in_image(const GroundImage& image, std::span<const Proposal> proposals) {
   std::vector<Proposal> out(proposals.begin(), proposals.end());

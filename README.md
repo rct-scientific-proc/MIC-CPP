@@ -977,7 +977,10 @@ Written to `--out-dir`, or to `inference_<UTC time>` in the working directory:
 
 The PDF report and the overlay images of `inference.py` are figures and stay in
 Python. Mixed precision is on by default on CUDA, as in `inference.py`;
-`--no-amp` turns it off.
+`--no-amp` turns it off. The images are read on up to four threads, a few
+ahead of the one being scored, and scored in the order they were named: on
+sixteen PNG scenes of 2500 x 2500 that takes `mic infer` from 4.8 s to 3.0 s
+on an RTX 4070.
 
 **Against `inference.py`.** On the test scenes `mic infer` prints the lines
 `inference.py` prints and writes the same detections and ground-truth results

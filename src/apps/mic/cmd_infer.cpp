@@ -32,6 +32,7 @@
 #include "metrics/metrics.h"
 #include "util/made_dirs.h"
 #include "util/path.h"
+#include "util/read_ahead.h"
 
 #include <nlohmann/json.hpp>
 
@@ -298,9 +299,13 @@ int run_infer(const InferOptions& options) {
   std::vector<ImageRecord> records;
   records.reserve(paths.size());
   std::size_t matched = 0;
+  // Read and fitted to the model on threads, ahead of the image being
+  // scored, and scored in the order they were named.
+  util::ReadAhead<image::Scene> scenes(paths.size(), [&](std::size_t i) {
+    return image::for_model(image::read(paths[i]), meta.in_channels, options.grayscale, paths[i]);
+  });
   for (const std::string& path : paths) {
-    const image::Scene scene =
-        image::for_model(image::read(path), meta.in_channels, options.grayscale, path);
+    const image::Scene scene = scenes.next();
     ImageRecord record;
     record.path = path;
     record.width = scene.width;
