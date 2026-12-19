@@ -2,6 +2,8 @@
 // the program mic_make_fixtures, and what the test must find in it is worked
 // out here as well - in plain code that shares nothing with the code under
 // test: loops where mic uses a library, a brute-force search where mic sorts.
+// (The trained networks of the model cases are inputs, made by `mic train`
+// itself; see model_cases.h.)
 #pragma once
 
 #include "util/rng.h"

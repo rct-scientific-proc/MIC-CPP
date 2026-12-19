@@ -9,6 +9,10 @@
 //   mic_make_fixtures DIR GROUP...         those groups only
 //
 // No Python, and no answer computed by the code under test: see tests/kit.
+// The one group that runs mic is "models": its networks are trained by `mic
+// train` (a few seconds each), and what the tests check them against - the
+// self-test logits, the probabilities of chosen rows - is the kit's own
+// arithmetic. A full run takes about 20 s, nearly all of it that training.
 #include "kit/kit.h"
 #include "kit/model_cases.h"
 #include "kit/model_data.h"
