@@ -1,0 +1,33 @@
+{
+  "name": "mic",
+  "version-string": "0.0.1",
+  "description": "C++ CLI port of the mic imbalanced snippet classifier trainer",
+  "builtin-baseline": "a06f181f28277b10436c3d239af078d6d0c1bc32",
+  "dependencies": [
+    {
+      "name": "hdf5",
+      "default-features": false,
+      "features": [
+        "zlib"
+      ]
+    },
+    "cli11",
+    "nlohmann-json",
+    {
+      "name": "libjpeg-turbo",
+      "features": [
+        "turbojpeg"
+      ]
+    },
+    "stb",
+    {
+      "name": "tiff",
+      "default-features": false,
+      "features": [
+        "jpeg",
+        "zip",
+        "zstd"
+      ]
+    }
+  ]
+}
