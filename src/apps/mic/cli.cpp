@@ -20,6 +20,7 @@
 // what to run themselves.
 #include "apps/mic/cli.h"
 
+#include "apps/mic/cmd_cascade.h"
 #include "apps/mic/cmd_train.h"
 #include "apps/mic/commands.h"
 #include "engine/bench.h"
@@ -29,6 +30,7 @@
 #include <exception>
 #include <iostream>
 #include <map>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -269,6 +271,8 @@ int run_cli(const std::vector<std::string>& arguments) {
   auto* train = add_train_command(app, train_command);
   SearchCommand search_command;
   auto* search = add_search_command(app, search_command);
+  CascadeCommands cascade_commands;
+  add_cascade_commands(app, cascade_commands);
 
   try {
     // CLI11 takes the arguments last first.
@@ -311,6 +315,9 @@ int run_cli(const std::vector<std::string>& arguments) {
     }
     if (*search) {
       return run_search(search_command);
+    }
+    if (const std::optional<int> code = run_cascade_command(cascade_commands)) {
+      return *code;
     }
   } catch (const std::exception& error) {
     std::cerr << "mic: error: " << error.what() << '\n';

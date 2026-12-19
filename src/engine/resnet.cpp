@@ -167,13 +167,21 @@ ResNetImpl::ResNetImpl(Arch arch_, std::int64_t num_classes, std::int64_t in_cha
   }
 }
 
-torch::Tensor ResNetImpl::forward(torch::Tensor x) {
+torch::Tensor ResNetImpl::features(torch::Tensor x) {
   x = bn1(conv1(x)).relu_();
   x = torch::max_pool2d(x, 3, 2, 1);
   x = layer1->forward(x);
   x = layer2->forward(x);
   x = layer3->forward(x);
-  x = layer4->forward(x);
+  return layer4->forward(x);
+}
+
+std::int64_t ResNetImpl::channels() const {
+  return base_width(arch) * 8 * (arch == Arch::resnet50 ? 4 : 1);
+}
+
+torch::Tensor ResNetImpl::forward(torch::Tensor x) {
+  x = features(std::move(x));
   x = torch::adaptive_avg_pool2d(x, {1, 1});
   x = torch::flatten(x, 1);
   return fc(x);

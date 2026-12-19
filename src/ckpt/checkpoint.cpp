@@ -16,6 +16,7 @@
 #include <iostream>
 #include <limits>
 #include <mutex>
+#include <stdexcept>
 #include <system_error>
 #include <thread>
 #include <utility>
@@ -450,6 +451,9 @@ Checkpoint read_file(const std::string& path, bool with_arrays, bool with_traini
     checkpoint.kind = Kind::checkpoint;
   } else if (*format == "weights") {
     checkpoint.kind = Kind::weights;
+  } else if (*format == "detector") {
+    throw FormatError(std::format(
+        "{} is a detector (mic detect-train), not a classifier's checkpoint", path));
   } else {
     throw FormatError(std::format("{}: unknown mic_format '{}'", path, *format));
   }
@@ -697,6 +701,92 @@ std::string conversion_hint(const std::string& path, std::string_view role) {
               fs::exists(given / (std::string(role) + ".pt"), error);
   }
   return pytorch ? std::format("{} checkpoint \"{}\"", kConvertCommand, path) : std::string();
+}
+
+}  // namespace mic::ckpt
+
+namespace mic::ckpt {
+
+namespace {
+
+Archive read_archive(const std::string& path, std::string_view expected, bool with_arrays) {
+  const std::scoped_lock lock(h5::library_mutex());
+  h5::quiet_errors();
+  if (H5Fis_accessible(path.c_str(), H5P_DEFAULT) <= 0) {
+    H5Eclear2(H5E_DEFAULT);
+    throw FormatError(std::format("{} is not an HDF5 file", path));
+  }
+  const h5::File file = h5::open_file(path);
+  const std::optional<std::string> format = h5::read_string_attribute(file.get(), "mic_format");
+  if (!format) {
+    throw FormatError(std::format("{} is an HDF5 file but not one mic wrote", path));
+  }
+  if (*format != expected) {
+    const std::string kind = *format == "checkpoint" ? "a classifier's checkpoint"
+                             : *format == "weights"  ? "a weights file"
+                                                     : "a " + *format;
+    throw FormatError(std::format("{} is {}, not a {}", path, kind, expected));
+  }
+  const std::int64_t version =
+      h5::read_integer_attribute(file.get(), "mic_format_version").value_or(1);
+  if (version > kFormatVersion) {
+    throw FormatError(std::format("{} is in format version {}; this mic reads up to version {}",
+                                  path, version, kFormatVersion));
+  }
+  if (!h5::is_dataset(file.get(), "meta")) {
+    throw FormatError(std::format("{}: missing /meta", path));
+  }
+  const std::vector<std::string> meta = h5::read_strings(h5::open_dataset(file.get(), "meta"));
+  if (meta.size() != 1) {
+    throw FormatError(std::format("{}: /meta must hold one string", path));
+  }
+  Archive archive;
+  archive.format = *format;
+  archive.meta = meta.front();
+  if (with_arrays) {
+    if (!h5::link_exists(file.get(), "model")) {
+      throw FormatError(std::format("{}: missing /model", path));
+    }
+    archive.model = read_arrays(path, file.get(), "model");
+  }
+  return archive;
+}
+
+}  // namespace
+
+void save_archive(const Archive& archive, const std::string& path) {
+  if (archive.format.empty() || archive.format == "checkpoint" || archive.format == "weights") {
+    throw std::invalid_argument("an archive's format names a kind of its own");
+  }
+  Checkpoint arrays;
+  arrays.model = archive.model;
+  check_arrays(arrays);
+  const fs::path target = util::to_path(path);
+  fs::path temporary = target;
+  temporary += ".tmp";
+  const std::string temporary_text = util::to_utf8(temporary);
+  retry_io(
+      [&] {
+        probe(temporary, std::ios::out | std::ios::trunc, "create");
+        const std::scoped_lock lock(h5::library_mutex());
+        h5::quiet_errors();
+        const h5::File file = h5::create_file(temporary_text);
+        h5::write_attribute(file.get(), "mic_format", archive.format);
+        h5::write_attribute(file.get(), "mic_format_version", kFormatVersion);
+        h5::write_string(file.get(), "meta", archive.meta);
+        write_arrays(file.get(), "model", archive.model);
+        h5::flush(file);
+      },
+      "write " + util::to_utf8(temporary.filename()));
+  retry_io([&] { fs::rename(temporary, target); },
+           "replace " + util::to_utf8(target.filename()));
+}
+
+Archive load_archive(const std::string& path, std::string_view format, bool with_arrays) {
+  const fs::path file = util::to_path(path);
+  retry_io([&file] { probe(file, std::ios::in, "open"); },
+           "open " + util::to_utf8(file.filename()));
+  return read_archive(path, format, with_arrays);
 }
 
 }  // namespace mic::ckpt

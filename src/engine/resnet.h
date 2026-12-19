@@ -59,6 +59,11 @@ TORCH_MODULE(Bottleneck);
 struct ResNetImpl : torch::nn::Module {
   ResNetImpl(Arch arch, std::int64_t num_classes, std::int64_t in_channels = 3);
   torch::Tensor forward(torch::Tensor x);
+  // The last stage's map, before the pooling and the final layer: a 32nd of
+  // the input's size, channels() wide. What a detector builds on.
+  torch::Tensor features(torch::Tensor x);
+  // The width of features(): 512 for ResNet-18/34, 2048 for -50, 64 for tiny.
+  [[nodiscard]] std::int64_t channels() const;
 
   Arch arch;
   torch::nn::Conv2d conv1{nullptr};

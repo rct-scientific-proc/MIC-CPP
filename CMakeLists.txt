@@ -104,13 +104,15 @@ target_link_libraries(mic_detect PUBLIC mic_metrics
                                  PRIVATE nlohmann_json::nlohmann_json mic_warnings)
 
 # ---- mic_engine: the only code that includes LibTorch headers ----------------
-# Its public headers (engine/bench.h, engine/predict.h, engine/resize.h,
-# engine/scorer.h, engine/torch_file.h, engine/trainer.h) are torch-free, so
-# everything outside this library compiles without the LibTorch headers.
+# Its public headers (engine/bench.h, engine/detector.h, engine/predict.h,
+# engine/resize.h, engine/scorer.h, engine/torch_file.h, engine/trainer.h) are
+# torch-free, so everything outside this library compiles without the LibTorch
+# headers.
 add_library(mic_engine STATIC
   src/engine/amp.cpp
   src/engine/augment.cpp
   src/engine/bench.cpp
+  src/engine/detector.cpp
   src/engine/focal.cpp
   src/engine/optim.cpp
   src/engine/predict.cpp
@@ -147,10 +149,28 @@ target_include_directories(mic_train PUBLIC src)
 target_link_libraries(mic_train PUBLIC mic_engine mic_metrics mic_ckpt mic_data
                                 PRIVATE nlohmann_json::nlohmann_json mic_warnings)
 
+# ---- mic_cascade: the detection cascade - projects, chips, heat maps (no torch) ----
+add_library(mic_cascade STATIC
+  src/cascade/detect.cpp
+  src/cascade/detector_file.cpp
+  src/cascade/ground.cpp
+  src/cascade/heatmap.cpp
+  src/cascade/match.cpp
+  src/cascade/mine.cpp
+  src/cascade/project.cpp
+  src/cascade/raster.cpp
+  src/cascade/train.cpp
+)
+target_include_directories(mic_cascade PUBLIC src)
+target_link_libraries(mic_cascade PUBLIC mic_engine mic_image mic_ckpt mic_data
+                                  PRIVATE mic_train mic_metrics mic_h5 nlohmann_json::nlohmann_json
+                                          mic_warnings)
+
 # ---- mic_cli: the command line and its subcommands ------------------------------
 # A library so the tests can run the whole command line in-process.
 add_library(mic_cli STATIC
   src/apps/mic/cli.cpp
+  src/apps/mic/cmd_cascade.cpp
   src/apps/mic/cmd_ckptinfo.cpp
   src/apps/mic/cmd_evaluate.cpp
   src/apps/mic/cmd_infer.cpp
@@ -163,7 +183,7 @@ add_library(mic_cli STATIC
 )
 target_include_directories(mic_cli PUBLIC src)
 target_compile_definitions(mic_cli PRIVATE MIC_VERSION="${PROJECT_VERSION}")
-target_link_libraries(mic_cli PRIVATE mic_train mic_engine mic_ckpt mic_metrics mic_detect
+target_link_libraries(mic_cli PRIVATE mic_cascade mic_train mic_engine mic_ckpt mic_metrics mic_detect
                                       mic_image mic_data mic_h5
                                       CLI11::CLI11 nlohmann_json::nlohmann_json mic_warnings)
 

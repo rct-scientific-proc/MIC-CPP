@@ -185,6 +185,24 @@ std::optional<std::string> find_checkpoint(const std::string& path, std::string_
 // harm, because find_checkpoint takes the newest.
 void prune_role(const std::string& directory, std::string_view role, const std::string& keep);
 
+// ---- the same layout for another kind of network ------------------------------------
+
+// A file laid out as a checkpoint for a network that is not a classifier
+// (the cascade's detector, engine/detector.h): the attribute mic_format names
+// its kind, /meta is a JSON object of its own, /model holds its tensors.
+struct Archive {
+  std::string format;       // mic_format: neither "checkpoint" nor "weights"
+  std::string meta = "{}";  // the text of a JSON object
+  std::vector<Array> model;
+};
+
+// Written as save() writes a checkpoint: through a temporary file and a rename.
+void save_archive(const Archive& archive, const std::string& path);
+
+// Reads one whose mic_format is `format`. Throws FormatError, naming the file,
+// for anything else: another kind, a checkpoint, not HDF5.
+Archive load_archive(const std::string& path, std::string_view format, bool with_arrays = true);
+
 // For the error after find_checkpoint finds nothing: if the path is a .pt
 // file or a directory holding <role>_*.pt, the converter command that turns
 // it into a checkpoint this program reads. Empty otherwise.

@@ -8,12 +8,16 @@
 // each is defined to do. And the reader of
 // PyTorch's own files: the tensors of state dicts torch.save wrote, against
 // the weights file the kit wrote from the same tensors and against the
-// formulas the small files were filled by (tests/data/torch).
+// formulas the small files were filled by (tests/data/torch). Last, the
+// cascade's detector: its layers and names, the padding of an image, the
+// bands it takes, a backbone's weights, and that steps of training lower its
+// loss.
 //
 //   mic_engine_test <fixtures> [SECTION]
 //
 // With SECTION, only the sections whose name contains it run: preprocess,
-// models, refusals, torch files, focal, optimizers, augment, trainer.
+// models, refusals, torch files, focal, optimizers, augment, trainer,
+// detector.
 //
 // The directory is the one mic_make_fixtures wrote. Everything runs on the
 // CPU and, when LibTorch has one, on the CUDA device too - the trainer's
@@ -22,6 +26,7 @@
 #include "data/snippet_file.h"
 #include "engine/amp.h"
 #include "engine/augment.h"
+#include "engine/detector.h"
 #include "engine/focal.h"
 #include "engine/optim.h"
 #include "engine/predict.h"
@@ -1588,6 +1593,244 @@ void run_torch_files(const fs::path& fixtures) {
   fs::remove_all(scratch, ignored);
 }
 
+// ---- the cascade's detector ------------------------------------------------------------
+
+// Bytes (height, width, bands) that vary across the image and between bands.
+std::vector<std::uint8_t> pattern(std::int64_t height, std::int64_t width, std::int64_t bands,
+                                  std::uint32_t salt) {
+  std::vector<std::uint8_t> bytes(static_cast<std::size_t>(height * width * bands));
+  for (std::size_t i = 0; i < bytes.size(); ++i) {
+    bytes[i] = static_cast<std::uint8_t>(((i * 2654435761U) + salt) >> 13);
+  }
+  return bytes;
+}
+
+void run_detector(const std::string& device) {
+  const std::string on = " (" + device + ")";
+  const auto options_of = [&](const std::string& arch, std::int64_t classes, std::int64_t bands,
+                              std::uint64_t seed) {
+    engine::DetectorOptions options;
+    options.arch = arch;
+    options.classes = classes;
+    options.bands = bands;
+    options.device = device;
+    options.seed = seed;
+    return options;
+  };
+
+  // ---- the layers, by name ----
+  const engine::DetectorWidths tiny = engine::detector_widths("tiny");
+  const engine::DetectorWidths resnet = engine::detector_widths("resnet18");
+  expect(tiny.neck[0] == 32 && tiny.neck[1] == 32 && tiny.neck[2] == 32 && tiny.head == 16,
+         "tiny's detector widths are 32, 32, 32 and 16");
+  expect(resnet.neck[0] == 256 && resnet.neck[1] == 128 && resnet.neck[2] == 64 &&
+             resnet.head == 64,
+         "a ResNet's detector widths are 256, 128, 64 and 64");
+  engine::Detector detector(options_of("tiny", 2, 3, 7));
+  expect(detector.device() == device, "the detector runs where it is asked to" + on);
+  expect(detector.in_channels() == 3, "three bands: three input channels" + on);
+  const std::vector<ckpt::Array> state = detector.state();
+  bool named = true;
+  bool no_fc = true;
+  for (const ckpt::Array& array : state) {
+    named = named && (array.name.starts_with("backbone.") || array.name.starts_with("neck.") ||
+                      array.name.starts_with("heat.") || array.name.starts_with("offset."));
+    no_fc = no_fc && !array.name.starts_with("backbone.fc.");
+  }
+  expect(named, "every tensor is the backbone's, the neck's or a head's" + on);
+  expect(no_fc, "the backbone has no final layer" + on);
+  const auto shape_is = [&](const std::string& name, const std::vector<std::int64_t>& shape) {
+    const ckpt::Array* array = find_array(state, name);
+    expect(array != nullptr && array->shape == shape,
+           std::format("{} has the shape cascade.md's table gives{}", name, on));
+  };
+  shape_is("backbone.conv1.weight", {8, 3, 7, 7});
+  shape_is("neck.0.weight", {64, 32, 4, 4});  // transposed: (in, out, kh, kw)
+  shape_is("neck.1.weight", {32});
+  shape_is("neck.3.weight", {32, 32, 4, 4});
+  shape_is("neck.6.weight", {32, 32, 4, 4});
+  shape_is("heat.0.weight", {16, 32, 3, 3});
+  shape_is("heat.2.weight", {2, 16, 1, 1});
+  shape_is("offset.2.weight", {2, 16, 1, 1});
+  expect(find_array(state, "neck.0.bias") == nullptr,
+         "the transposed convolutions have no bias" + on);
+  if (const ckpt::Array* bias = find_array(state, "heat.2.bias")) {
+    const auto prior = static_cast<float>(-std::log(9.0));
+    bool all = true;
+    for (const float value : floats_of(*bias)) {
+      all = all && value == prior;
+    }
+    expect(all, "the heat's bias starts at -log(9): a prior of 0.1" + on);
+  } else {
+    expect(false, "the detector has heat.2.bias" + on);
+  }
+
+  // ---- whole images: the grid, and the padding ----
+  const std::vector<std::uint8_t> image = pattern(37, 50, 3, 1);
+  const engine::Detector::Maps maps = detector.run(image, 37, 50);
+  expect(maps.height == 10 && maps.width == 13, "a 37 x 50 image gives 10 x 13 cells" + on);
+  expect(maps.heat.size() == 2U * 10 * 13 && maps.offset.size() == 2U * 10 * 13,
+         "a map per class and two offsets, cell by cell" + on);
+  expect(std::all_of(maps.heat.begin(), maps.heat.end(),
+                     [](float v) { return v > 0.0F && v < 1.0F; }),
+         "the heat is a sigmoid's" + on);
+  std::vector<std::uint8_t> padded(64 * 64 * 3, 0);
+  for (std::size_t y = 0; y < 37; ++y) {
+    std::memcpy(padded.data() + y * 64 * 3, image.data() + y * 50 * 3, 50 * 3);
+  }
+  const engine::Detector::Maps whole = detector.run(padded, 64, 64);
+  double worst = 0.0;
+  for (std::int64_t c = 0; c < 2; ++c) {
+    for (std::int64_t i = 0; i < 10; ++i) {
+      for (std::int64_t j = 0; j < 13; ++j) {
+        const auto at = static_cast<std::size_t>((c * 10 + i) * 13 + j);
+        const auto there = static_cast<std::size_t>((c * 16 + i) * 16 + j);
+        worst = std::max(
+            {worst, std::abs(static_cast<double>(maps.heat[at]) - whole.heat[there]),
+             std::abs(static_cast<double>(maps.offset[at]) - whole.offset[there])});
+      }
+    }
+  }
+  expect(worst < 1e-5, std::format("an image is padded with zeros to a multiple of 32: {:.2e} "
+                                   "from the padded image's maps{}",
+                                   worst, on));
+
+  // ---- the bands ----
+  engine::Detector one_band(options_of("tiny", 2, 1, 11));
+  expect(one_band.in_channels() == 3, "one band: three input channels" + on);
+  engine::Detector three_bands(options_of("tiny", 2, 3, 12));
+  three_bands.load_state(one_band.state());
+  const std::vector<std::uint8_t> grey = pattern(32, 32, 1, 5);
+  std::vector<std::uint8_t> repeated;
+  for (const std::uint8_t value : grey) {
+    repeated.insert(repeated.end(), 3, value);
+  }
+  expect(max_abs_difference(one_band.run(grey, 32, 32).heat,
+                            three_bands.run(repeated, 32, 32).heat) < 1e-6,
+         "one band is the same band three times" + on);
+  engine::Detector four_bands(options_of("tiny", 1, 4, 13));
+  expect(four_bands.in_channels() == 4, "four bands: four input channels" + on);
+  {
+    engine::DetectorOptions bad = options_of("tiny", 1, 4, 13);
+    bad.imagenet_norm = true;
+    expect_invalid([&] { const engine::Detector refused(bad); }, "ImageNet",
+                   "ImageNet's normalisation is refused for four bands" + on);
+    expect_invalid([&] { const engine::Detector refused(options_of("tiny", 0, 3, 1)); }, "class",
+                   "a detector of no class is refused" + on);
+  }
+
+  // ---- a backbone's weights ----
+  ckpt::Checkpoint weights;
+  weights.kind = ckpt::Kind::weights;
+  weights.meta.arch = "tiny";
+  for (const ckpt::Array& array : state) {
+    if (array.name.starts_with("backbone.")) {
+      ckpt::Array copy = array;
+      copy.name = array.name.substr(9);
+      weights.model.push_back(std::move(copy));
+    }
+  }
+  {
+    ckpt::Array fc;
+    fc.name = "fc.weight";
+    fc.shape = {5, 64};
+    fc.data.resize(5 * 64 * sizeof(float));
+    weights.model.push_back(std::move(fc));
+  }
+  engine::Detector fresh(options_of("tiny", 1, 3, 99));
+  fresh.load_backbone(weights);
+  bool same = true;
+  for (const ckpt::Array& array : fresh.state()) {
+    if (array.name.starts_with("backbone.")) {
+      const ckpt::Array* source = find_array(state, array.name);
+      same = same && source != nullptr && source->data == array.data;
+    }
+  }
+  expect(same, "a classifier's weights load into the backbone, its final layer left out" + on);
+  four_bands.load_backbone(weights);
+  {
+    const ckpt::Array* source = find_array(weights.model, "conv1.weight");
+    const std::vector<ckpt::Array> four_state = four_bands.state();
+    const ckpt::Array* fitted = find_array(four_state, "backbone.conv1.weight");
+    bool fits = source != nullptr && fitted != nullptr &&
+                fitted->shape == std::vector<std::int64_t>{8, 4, 7, 7};
+    if (fits) {
+      const std::vector<float> from = floats_of(*source);
+      const std::vector<float> to = floats_of(*fitted);
+      for (std::size_t o = 0; o < 8 && fits; ++o) {
+        for (std::size_t c = 0; c < 4; ++c) {
+          for (std::size_t k = 0; k < 49; ++k) {
+            const float want = from[((o * 3) + (c % 3)) * 49 + k] * 0.75F;
+            fits = fits && std::abs(to[((o * 4) + c) * 49 + k] - want) <= 1e-6F;
+          }
+        }
+      }
+    }
+    expect(fits, "the first convolution is tiled across four bands and scaled by 3/4" + on);
+  }
+  weights.meta.arch = "resnet18";
+  expect_format_error([&] { fresh.load_backbone(weights); }, "resnet18",
+                      "another network's weights are refused" + on);
+
+  // ---- the state, back ----
+  engine::Detector copy(options_of("tiny", 2, 3, 1234));
+  copy.load_state(state);
+  expect(max_abs_difference(copy.run(image, 37, 50).heat, maps.heat) == 0.0,
+         "a detector given another's state answers as it does" + on);
+
+  // ---- steps of training ----
+  // One class, two tiles of 64 pixels, one object each: a hot cell and its
+  // offset. Thirty steps on the same batch must bring the loss well down, and
+  // leave the object's cell the hottest of its tile.
+  engine::Detector learner(options_of("tiny", 1, 3, 3));
+  const std::int64_t size = 64;
+  const std::int64_t cells = size / 4;
+  const auto grid = static_cast<std::size_t>(cells * cells);
+  const std::vector<std::uint8_t> tiles = pattern(2 * size, size, 3, 9);
+  std::vector<float> heat(2 * grid, 0.0F);
+  std::vector<float> offset(2 * 2 * grid, 0.0F);
+  std::vector<std::uint8_t> centre(2 * grid, 0);
+  const std::array<std::array<std::int64_t, 2>, 2> hot{{{5, 9}, {12, 3}}};  // (row, column)
+  for (std::size_t t = 0; t < 2; ++t) {
+    const auto cell = static_cast<std::size_t>(hot[t][0] * cells + hot[t][1]);
+    heat[t * grid + cell] = 1.0F;
+    centre[t * grid + cell] = 1;
+    offset[t * 2 * grid + cell] = 0.25F;
+    offset[(t * 2 + 1) * grid + cell] = 0.75F;
+  }
+  try {
+    (void)learner.train_step(tiles, 2, size, heat, offset, centre, 2);
+    expect(false, "train_step before start_training is refused" + on);
+  } catch (const std::logic_error&) {
+    expect(true, "train_step before start_training is refused" + on);
+  }
+  learner.start_training(1e-2, 0.0);
+  expect_invalid([&] { (void)learner.train_step(tiles, 2, 48, heat, offset, centre, 2); }, "32",
+                 "a tile that is not a multiple of 32 is refused" + on);
+  expect_invalid([&] { (void)learner.train_step(tiles, 2, size, offset, offset, centre, 2); },
+                 "size", "targets of the wrong size are refused" + on);
+  const engine::Detector::Loss first = learner.train_step(tiles, 2, size, heat, offset, centre, 2);
+  engine::Detector::Loss last = first;
+  for (int step = 0; step < 30; ++step) {
+    last = learner.train_step(tiles, 2, size, heat, offset, centre, 2);
+  }
+  expect(std::isfinite(first.heat) && std::isfinite(first.offset) && first.heat > 0.0,
+         "the loss is a finite number" + on);
+  expect(last.heat < 0.5 * first.heat && last.offset < first.offset,
+         std::format("thirty steps on one batch bring the loss down: heat {:.4f} -> {:.4f}, "
+                     "offset {:.4f} -> {:.4f}{}",
+                     first.heat, last.heat, first.offset, last.offset, on));
+  const engine::Detector::Maps learned =
+      learner.run(std::span(tiles).subspan(0, static_cast<std::size_t>(size * size * 3)), size,
+                  size);
+  const auto hot_cell = static_cast<std::size_t>(hot[0][0] * cells + hot[0][1]);
+  const float hottest = *std::max_element(learned.heat.begin(), learned.heat.end());
+  expect(learned.heat[hot_cell] == hottest,
+         std::format("after training, the object's cell scores highest of its tile ({:.3f}, "
+                     "the highest {:.3f}){}",
+                     learned.heat[hot_cell], hottest, on));
+}
+
 int main(int argc, char** argv) {
   if (argc != 2 && argc != 3) {
     std::cerr << "usage: mic_engine_test <fixtures> [SECTION]\n";
@@ -1610,6 +1853,7 @@ int main(int argc, char** argv) {
   const bool optimizers = wanted("optimizers");
   const bool augment = wanted("augment");
   const bool trainer = wanted("trainer");
+  const bool detector = wanted("detector");
   if (ran.empty()) {
     std::cout << std::format("FAIL no section is named like '{}'\n", only);
     return 1;
@@ -1649,6 +1893,9 @@ int main(int argc, char** argv) {
       }
       if (augment) {
         run_augment(device);
+      }
+      if (detector) {
+        run_detector(device);
       }
     }
     if (trainer) {

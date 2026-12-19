@@ -1,0 +1,333 @@
+#include "cascade/mine.h"
+
+#include "cascade/detector_file.h"
+#include "cascade/ground.h"
+#include "cascade/match.h"
+#include "cascade/progress.h"
+#include "cascade/project.h"
+#include "h5/h5.h"
+#include "util/path.h"
+
+#include <algorithm>
+#include <cmath>
+#include <filesystem>
+#include <format>
+#include <iostream>
+#include <limits>
+#include <mutex>
+#include <ostream>
+#include <span>
+#include <stdexcept>
+#include <system_error>
+
+namespace mic::cascade {
+
+namespace {
+
+namespace fs = std::filesystem;
+
+// One chip to cut.
+struct Row {
+  double x = 0.0;  // where it is cut, in pixels of the resampled image
+  double y = 0.0;
+  double source_x = 0.0;  // the same place in the image's own pixels
+  double source_y = 0.0;
+  std::uint16_t label = 0;
+  MinedKind kind = MinedKind::found;
+  float score = std::numeric_limits<float>::quiet_NaN();
+};
+
+// h5py's bool: an 8-bit enumeration of FALSE and TRUE, over `base`.
+h5::Datatype bool_type(hid_t base) {
+  h5::Datatype type(H5Tenum_create(base));
+  const std::int8_t no = 0;
+  const std::int8_t yes = 1;
+  if (!type || H5Tenum_insert(type.get(), "FALSE", &no) < 0 ||
+      H5Tenum_insert(type.get(), "TRUE", &yes) < 0) {
+    h5::fail("cannot make the boolean type");
+  }
+  return type;
+}
+
+}  // namespace
+
+std::vector<MinedRow> mined_rows(std::span<const std::int64_t> found,
+                                 const std::vector<bool>& near, std::span<const Point> labels,
+                                 std::int64_t max_negatives, std::uint16_t hard_negative) {
+  std::vector<MinedRow> rows;
+  std::vector<bool> taken(labels.size(), false);
+  std::int64_t mistakes = 0;
+  for (std::size_t p = 0; p < found.size(); ++p) {
+    MinedRow row;
+    row.proposal = static_cast<std::int64_t>(p);
+    if (found[p] >= 0) {
+      const auto object = static_cast<std::size_t>(found[p]);
+      taken[object] = true;
+      row.kind = MinedKind::found;
+      row.object = found[p];
+      row.label = static_cast<std::uint16_t>(labels[object].class_index);
+    } else if (!near[p] && mistakes < max_negatives) {
+      ++mistakes;
+      row.kind = MinedKind::mistake;
+      row.label = hard_negative;
+    } else {
+      continue;
+    }
+    rows.push_back(row);
+  }
+  for (std::size_t object = 0; object < labels.size(); ++object) {
+    if (!taken[object]) {
+      MinedRow row;
+      row.kind = MinedKind::missed;
+      row.object = static_cast<std::int64_t>(object);
+      row.label = static_cast<std::uint16_t>(labels[object].class_index);
+      rows.push_back(row);
+    }
+  }
+  return rows;
+}
+
+MineResult run_detect_mine(const MineOptions& o, std::ostream& log) {
+  if (!(o.threshold > 0.0) || o.threshold >= 1.0) {
+    throw std::invalid_argument("--threshold must be above 0 and below 1");
+  }
+  if (o.max_negatives < 0) {
+    throw std::invalid_argument("--max-negatives must be at least 0");
+  }
+  if (o.gsd && !(*o.gsd > 0.0)) {
+    throw std::invalid_argument("--gsd must be above 0");
+  }
+  if (o.out.empty()) {
+    throw std::invalid_argument("no output file");
+  }
+  const DetectorFile file = load_detector(o.detector);
+  const DetectorMeta& meta = file.meta;
+  const Project project = read_project(o.project, o.image_dirs);
+  if (project.classes != meta.classes) {
+    throw ProjectError(std::format(
+        "{}: its classes are not the ones {} was trained on (the same names, in the same order)",
+        project.path, o.detector));
+  }
+  const std::size_t n = project.images.size();
+  std::vector<Split> split(n);
+  std::vector<std::string> unnamed;
+  std::vector<std::string> missing;
+  for (std::size_t i = 0; i < n; ++i) {
+    const ProjectImage& image = project.images[i];
+    if (image.resolved.empty()) {
+      missing.push_back(image.path);
+    }
+    const std::optional<Split> s = meta.split_of(image.path);
+    if (s) {
+      split[i] = *s;
+    } else if (o.new_split) {
+      split[i] = *o.new_split;
+    } else {
+      unnamed.push_back(image.path);
+    }
+  }
+  const auto list = [](const std::vector<std::string>& paths) {
+    std::string text;
+    for (std::size_t i = 0; i < paths.size() && i < 5; ++i) {
+      text += "\n  " + paths[i];
+    }
+    if (paths.size() > 5) {
+      text += std::format("\n  and {} more", paths.size() - 5);
+    }
+    return text;
+  };
+  if (!missing.empty()) {
+    throw ProjectError(std::format(
+        "{}: {} of its images are not where it says, nor beside it, nor in any --images "
+        "folder:{}",
+        project.path, missing.size(), list(missing)));
+  }
+  if (!unnamed.empty()) {
+    throw ProjectError(std::format(
+        "{} gives no split for {} of the project's images (it was not trained on them); say "
+        "where they go with --new-split train|validate|test:{}",
+        o.detector, unnamed.size(), list(unnamed)));
+  }
+
+  engine::Detector detector(meta.network(o.device));
+  detector.load_state(file.model);
+  const auto classes = static_cast<std::int64_t>(meta.classes.size());
+  const auto hard_negative = static_cast<std::uint16_t>(classes);
+  log << std::format("detector: {} (epoch {}, {} on {}); proposals at {} and above\n",
+                     o.detector, meta.epoch, meta.arch, detector.device(), o.threshold);
+  log << std::format("chips: {} pixels over {} m; a proposal finds an object within {} m\n",
+                     meta.pixels, meta.metres, meta.match_metres);
+
+  // ---- the detector over every image: which chips to cut ------------------------------
+  ProgressLine progress(o.progress);
+  MineResult result;
+  result.images = static_cast<std::int64_t>(n);
+  std::vector<std::vector<Row>> rows(n);
+  for (std::size_t i = 0; i < n; ++i) {
+    progress.show(std::format("  detecting {}/{}", i + 1, n));
+    const ProjectImage& image = project.images[i];
+    const GroundImage ground = load_ground_image(image, meta.metres, meta.pixels, o.gsd);
+    if (ground.bytes.channels != meta.bands) {
+      progress.clear();
+      throw ProjectError(std::format("{} has {} bands; the detector was trained on {}",
+                                     image.path, ground.bytes.channels, meta.bands));
+    }
+    const std::vector<Proposal> proposals =
+        propose(detector, ground, classes, o.threshold, meta.suppress_metres, meta.max_proposals);
+    const std::vector<std::int64_t> found = match_labels(ground, proposals, meta.match_metres);
+    const std::vector<Proposal> placed = in_image(ground, proposals);
+    // A proposal on an object no nearer than the reach: a second peak on it,
+    // or one off its centre - not ground.
+    std::vector<bool> near(proposals.size(), false);
+    for (std::size_t p = 0; p < proposals.size(); ++p) {
+      for (const Point& label : ground.labels) {
+        const double dx = (placed[p].x - label.x) * ground.metres_x;
+        const double dy = (placed[p].y - label.y) * ground.metres_y;
+        near[p] = near[p] || std::sqrt(dx * dx + dy * dy) <= meta.object_metres;
+      }
+      if (found[p] < 0 && near[p]) {
+        result.near_objects += 1;
+      }
+    }
+    const auto s = static_cast<std::size_t>(split[i]);
+    std::int64_t mistakes = 0;
+    for (const MinedRow& mined :
+         mined_rows(found, near, ground.labels, o.max_negatives, hard_negative)) {
+      Row row;
+      row.label = mined.label;
+      row.kind = mined.kind;
+      if (mined.kind == MinedKind::missed) {
+        const auto object = static_cast<std::size_t>(mined.object);
+        row.x = ground.points[object].x;
+        row.y = ground.points[object].y;
+        row.source_x = ground.labels[object].x;
+        row.source_y = ground.labels[object].y;
+        result.missed[s] += 1;
+      } else {
+        const auto p = static_cast<std::size_t>(mined.proposal);
+        row.x = proposals[p].x;
+        row.y = proposals[p].y;
+        row.source_x = placed[p].x;
+        row.source_y = placed[p].y;
+        row.score = proposals[p].score;
+        if (mined.kind == MinedKind::found) {
+          result.found[s] += 1;
+        } else {
+          result.mistakes[s] += 1;
+          ++mistakes;
+        }
+      }
+      rows[i].push_back(row);
+    }
+    std::int64_t unmatched = 0;
+    for (std::size_t p = 0; p < proposals.size(); ++p) {
+      unmatched += found[p] < 0 && !near[p] ? 1 : 0;
+    }
+    result.mistakes_dropped += unmatched - mistakes;
+    result.rows += static_cast<std::int64_t>(rows[i].size());
+  }
+  progress.clear();
+
+  // ---- the chips, image by image, into the dataset file -------------------------------
+  const fs::path target = util::to_path(o.out);
+  fs::path temporary = target;
+  temporary += ".tmp";
+  const std::int64_t p = meta.pixels;
+  const auto chip_bytes = static_cast<std::size_t>(p * p * meta.bands);
+  const auto total = static_cast<hsize_t>(result.rows);
+  std::vector<std::uint16_t> labels;
+  std::vector<std::int8_t> gt;
+  std::vector<std::uint8_t> splits;
+  std::vector<std::int32_t> source_index;
+  std::vector<double> source_x;
+  std::vector<double> source_y;
+  std::vector<float> score;
+  std::vector<std::uint8_t> kind;
+  std::vector<std::string> source_paths;
+  for (std::size_t i = 0; i < n; ++i) {
+    source_paths.push_back(project.images[i].path);
+    for (const Row& row : rows[i]) {
+      labels.push_back(row.label);
+      gt.push_back(row.kind == MinedKind::mistake ? 0 : 1);
+      splits.push_back(static_cast<std::uint8_t>(split[i]));
+      source_index.push_back(static_cast<std::int32_t>(i));
+      source_x.push_back(row.source_x);
+      source_y.push_back(row.source_y);
+      score.push_back(row.score);
+      kind.push_back(static_cast<std::uint8_t>(row.kind));
+    }
+  }
+  std::vector<std::string> class_names = meta.classes;
+  class_names.emplace_back("hard_negative");
+  try {
+    const std::scoped_lock lock(h5::library_mutex());
+    h5::quiet_errors();
+    const h5::File out = h5::create_file(util::to_utf8(temporary));
+    const hid_t f = out.get();
+    const h5::Dataset images =
+        h5::create_dataset(f, "images", H5T_STD_U8LE,
+                           {total, static_cast<hsize_t>(p), static_cast<hsize_t>(p),
+                            static_cast<hsize_t>(meta.bands)});
+    hsize_t written = 0;
+    std::vector<std::uint8_t> chips;
+    for (std::size_t i = 0; i < n; ++i) {
+      if (rows[i].empty()) {
+        continue;
+      }
+      progress.show(std::format("  cutting chips {}/{}", i + 1, n));
+      const GroundImage ground =
+          load_ground_image(project.images[i], meta.metres, meta.pixels, o.gsd);
+      chips.assign(chip_bytes * rows[i].size(), 0);
+      for (std::size_t r = 0; r < rows[i].size(); ++r) {
+        cut_chip_into(ground.bytes, rows[i][r].x, rows[i][r].y, p,
+                      std::span(chips).subspan(r * chip_bytes, chip_bytes));
+      }
+      h5::write_rows(images, written, rows[i].size(), H5T_NATIVE_UINT8, chips.data());
+      written += rows[i].size();
+    }
+    progress.clear();
+    h5::write_dataset(f, "labels", H5T_STD_U16LE, H5T_NATIVE_UINT16, {total}, labels.data());
+    // HDF5 converts no integer to an enumeration: the values go in as one.
+    const h5::Datatype boolean = bool_type(H5T_STD_I8LE);
+    const h5::Datatype in_memory = bool_type(H5T_NATIVE_INT8);
+    h5::write_dataset(f, "gt", boolean.get(), in_memory.get(), {total}, gt.data());
+    h5::write_dataset(f, "split", H5T_STD_U8LE, H5T_NATIVE_UINT8, {total}, splits.data());
+    h5::write_strings(f, "classes", class_names);
+    h5::write_dataset(f, "source_index", H5T_STD_I32LE, H5T_NATIVE_INT32, {total},
+                      source_index.data());
+    h5::write_strings(f, "source_paths", source_paths);
+    h5::write_dataset(f, "source_x", H5T_IEEE_F64LE, H5T_NATIVE_DOUBLE, {total}, source_x.data());
+    h5::write_dataset(f, "source_y", H5T_IEEE_F64LE, H5T_NATIVE_DOUBLE, {total}, source_y.data());
+    h5::write_dataset(f, "detector_score", H5T_IEEE_F32LE, H5T_NATIVE_FLOAT, {total},
+                      score.data());
+    h5::write_dataset(f, "kind", H5T_STD_U8LE, H5T_NATIVE_UINT8, {total}, kind.data());
+    h5::flush(out);
+  } catch (...) {
+    progress.clear();
+    std::error_code ignored;
+    fs::remove(temporary, ignored);
+    throw;
+  }
+  fs::rename(temporary, target);
+
+  for (int s = 0; s < 3; ++s) {
+    const auto k = static_cast<std::size_t>(s);
+    log << std::format("  {:<8}  {} found, {} hard negatives, {} missed\n",
+                       split_name(static_cast<Split>(s)), result.found[k], result.mistakes[k],
+                       result.missed[k]);
+  }
+  if (result.near_objects > 0) {
+    log << std::format("  {} proposals left out: within {} m of a label they did not find (a "
+                       "second peak on an object, or one off its centre)\n",
+                       result.near_objects, meta.object_metres);
+  }
+  if (result.mistakes_dropped > 0) {
+    log << std::format("  {} more hard negatives left out past --max-negatives {}\n",
+                       result.mistakes_dropped, o.max_negatives);
+  }
+  log << std::format("dataset: {} ({} rows of {} x {} x {})\n", o.out, result.rows, p, p,
+                     meta.bands);
+  return result;
+}
+
+}  // namespace mic::cascade
