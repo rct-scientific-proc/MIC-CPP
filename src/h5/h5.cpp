@@ -927,6 +927,9 @@ std::optional<std::vector<ChunkStage>> chunk_stages(const DatasetInfo& info) {
   int compressors = 0;
   for (const H5Z_filter_t id : info.filter_ids) {
     if (id == H5Z_FILTER_SHUFFLE) {
+      if (compressors > 0) {
+        return std::nullopt;
+      }
       stages.push_back(ChunkStage::shuffle);
     } else if (id == H5Z_FILTER_DEFLATE) {
       stages.push_back(ChunkStage::gzip);
@@ -972,9 +975,9 @@ bool decode_chunk(std::span<const ChunkStage> stages, std::uint32_t skipped,
     return stored == size;
   }
   // The stages are undone last first, each from one buffer into the other
-  // and the last of them into `out`. Every stage but the one compressor
-  // keeps the size, so whatever a stage gives is `size` bytes or the chunk
-  // is damaged.
+  // and the last of them into `out`. The compressor is the last stage that
+  // was applied and the shuffles before it keep the size, so whatever a
+  // stage gives is `size` bytes or the chunk is damaged.
   std::span<const std::byte> from = work.first(stored);
   bool in_work = true;
   for (std::size_t i = stages.size(); i-- > 0;) {

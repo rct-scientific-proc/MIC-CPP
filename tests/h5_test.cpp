@@ -463,6 +463,9 @@ void test_chunk_stages() {
             std::vector<Stage>{Stage::shuffle, Stage::lzf},
         "stages: shuffle then LZF");
   check(!stages_of({H5Z_FILTER_DEFLATE, h5::kLzfFilter}), "stages: two compressors are refused");
+  check(!stages_of({H5Z_FILTER_DEFLATE, H5Z_FILTER_SHUFFLE}) &&
+            !stages_of({H5Z_FILTER_SHUFFLE, h5::kLzfFilter, H5Z_FILTER_SHUFFLE}),
+        "stages: a shuffle of compressed bytes is the library's to undo");
   check(!stages_of({H5Z_FILTER_DEFLATE, H5Z_FILTER_FLETCHER32}),
         "stages: a checksum is the library's to verify");
   check(!stages_of({H5Z_FILTER_SCALEOFFSET}), "stages: a filter mic cannot undo");

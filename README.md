@@ -184,6 +184,12 @@ The second kind is as fast as the cores it is given. 6250 gzip images of
 | Chunks decoded by the reader threads | 4,200 | 8,100 | 15,300 | 27,300 |
 | `--hdf5` (the locked path, and how these files were read before) | 4,000 | 3,900 | 3,900 | 3,900 |
 
+What a run gains is what its reader was holding back. On that file and an
+RTX 4070, an epoch of ResNet-18 (5,000 training images and 625 validation
+images) went from 3.2 s to 2.8 s, the GPU being the limit either way; an
+epoch of the `tiny` network, which the reader was limiting, from 1.6 s to
+0.6 s.
+
 A chunk that was never written, or that does not decompress, is asked of the
 library, which fills the first in and refuses the second in its own words.
 

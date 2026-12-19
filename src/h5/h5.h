@@ -207,8 +207,8 @@ enum class ChunkStage : std::uint8_t { shuffle, gzip, lzf };
 
 // A dataset's filter pipeline as stages, in the order they were applied on
 // writing. Nothing when the pipeline holds another filter (a checksum, a
-// compressor mic has no decoder for), more than one compressor, or more
-// stages than a chunk's mask has bits.
+// compressor mic has no decoder for), more than one compressor, a shuffle
+// of bytes already compressed, or more stages than a chunk's mask has bits.
 std::optional<std::vector<ChunkStage>> chunk_stages(const DatasetInfo& info);
 
 // Where one chunk lies in the file.
