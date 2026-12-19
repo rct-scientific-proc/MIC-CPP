@@ -8,7 +8,10 @@
 // PyTorch's own files: the tensors of state dicts torch.save wrote, against
 // the converter's and against the formulas the fixture script filled them by.
 //
-//   mic_engine_test <fixtures>
+//   mic_engine_test <fixtures> [SECTION]
+//
+// With SECTION, only the sections whose name contains it run: preprocess,
+// models, refusals, torch files, focal, optimizers, augment, trainer.
 //
 // The directory is the one cpp/tests/make_model_fixtures.py wrote. Everything
 // runs on the CPU and, when LibTorch has one, on the CUDA device too - the
@@ -108,8 +111,12 @@ double max_abs_difference(const std::vector<float>& a, const std::vector<float>&
   return worst;
 }
 
-// ---- preprocessing against dataset.py ----------------------------------------------
+// ---- preprocessing against its steps in plain loops ------------------------------------
 
+// A case of preprocess_cases.h5 (tests/kit/preprocess_cases.cpp): stored
+// images, and the tensor scaling, repeating one band to three, resizing and
+// normalising make of them, worked out in float32 with PyTorch's arithmetic
+// in PyTorch's order (tests/kit/oracle_resize.h).
 void run_preprocess_case(hid_t file, const std::string& name) {
   const h5::Group group = h5::open_group(file, name);
   const h5::Dataset stored_dataset = h5::open_dataset(group.get(), "stored");
@@ -147,13 +154,12 @@ void run_preprocess_case(hid_t file, const std::string& name) {
   spec.height = *h5::read_integer_attribute(group.get(), "height");
   spec.width = *h5::read_integer_attribute(group.get(), "width");
   spec.imagenet_norm = *h5::read_integer_attribute(group.get(), "imagenet_norm") != 0;
-  const bool rounded = *h5::read_integer_attribute(group.get(), "rounded_resize") != 0;
-  // dataset.py resizes uint8 images as uint8, rounding after each of the two
-  // passes: about one grey level away from a float resize at worst, more
-  // after dividing by ImageNet's deviations. Everything else must agree to
-  // rounding error.
-  const double tolerance = rounded ? (spec.imagenet_norm ? 1.5 / 255.0 / 0.224 : 1.5 / 255.0)
-                                   : 5e-5;
+  const auto differs_by = [&expected](const torch::Tensor& out) {
+    const torch::Tensor host = out.to(torch::kCPU).contiguous();
+    return max_abs_difference(
+        std::vector<float>(host.data_ptr<float>(), host.data_ptr<float>() + host.numel()),
+        expected);
+  };
 
   for (const std::string& device_name : devices()) {
     const torch::Device device = engine::resolve_device(device_name);
@@ -163,6 +169,16 @@ void run_preprocess_case(hid_t file, const std::string& name) {
         preprocess.stored_type());
     const torch::Tensor out = preprocess(batch);
     const std::string what = std::format("{} on {}", name, device_name);
+    // The expected values were worked out in float32 the way LibTorch's CPU
+    // kernel works - for a float input the Windows build gives them to the
+    // last bit. What may be left on the CPU is a rounding step or two taken
+    // another way (the resize's multiply-adds fused, as the Linux build seems
+    // to; uint8 scaled by multiplying with a rounded 1/255): a few units in the
+    // last place, which normalising, a division by about 0.225, makes up to
+    // 4.4 times larger - up to about 1e-6 here. CUDA's kernel works out the
+    // resize's weights its own way: up to about 1.5e-6 apart before
+    // normalising, 6e-6 after.
+    const double tolerance = device.is_cuda() ? 2e-5 : 2e-6;
 
     const std::vector<std::int64_t> shape(out.sizes().begin(), out.sizes().end());
     const std::vector<std::int64_t> want_shape(expected_info.shape.begin(),
@@ -174,12 +190,10 @@ void run_preprocess_case(hid_t file, const std::string& name) {
     if (shape != want_shape) {
       continue;
     }
-    const torch::Tensor host = out.to(torch::kCPU).contiguous();
-    const std::vector<float> got(host.data_ptr<float>(), host.data_ptr<float>() + host.numel());
-    const double worst = max_abs_difference(got, expected);
-    expect(worst <= tolerance,
-           std::format("{}: differs from dataset.py by {:.3g} (allowed {:.3g})", what, worst,
-                       tolerance));
+    const double worst = differs_by(out);
+    expect(worst <= tolerance, std::format("{}: differs from the expected tensor by {:.3g} "
+                                           "(allowed {:.3g})",
+                                           what, worst, tolerance));
 
     // The same batch asked for channels-last (what forward-only passes on
     // CUDA are fed): the same values, laid out the other way.
@@ -193,9 +207,11 @@ void run_preprocess_case(hid_t file, const std::string& name) {
                swapped.scalar_type() == torch::kFloat32,
            what + ": channels-last when asked for");
     if (swapped_shape == want_shape) {
-      const double apart = (swapped - out).abs().max().item<double>();
-      expect(apart <= 1e-5,
-             std::format("{}: channels-last values differ from NCHW by {:.3g}", what, apart));
+      const double apart = differs_by(swapped);
+      expect(apart <= tolerance,
+             std::format("{}: channels-last, differs from the expected tensor by {:.3g} "
+                         "(allowed {:.3g})",
+                         what, apart, tolerance));
     }
   }
 }
@@ -1558,41 +1574,82 @@ void run_torch_files(const fs::path& fixtures) {
 }
 
 int main(int argc, char** argv) {
-  if (argc != 2) {
-    std::cerr << "usage: mic_engine_test <fixtures>\n";
+  if (argc != 2 && argc != 3) {
+    std::cerr << "usage: mic_engine_test <fixtures> [SECTION]\n";
     return 2;
+  }
+  const std::string only = argc == 3 ? argv[2] : "";
+  std::string ran;
+  const auto wanted = [&](const std::string& name) {
+    if (!only.empty() && name.find(only) == std::string::npos) {
+      return false;
+    }
+    ran += (ran.empty() ? "" : ", ") + name;
+    return true;
+  };
+  const bool preprocess = wanted("preprocess");
+  const bool models = wanted("models");
+  const bool refusals = wanted("refusals");
+  const bool torch_files = wanted("torch files");
+  const bool focal = wanted("focal");
+  const bool optimizers = wanted("optimizers");
+  const bool augment = wanted("augment");
+  const bool trainer = wanted("trainer");
+  if (ran.empty()) {
+    std::cout << std::format("FAIL no section is named like '{}'\n", only);
+    return 1;
   }
   try {
     h5::quiet_errors();
     const fs::path fixtures = mic::util::to_path(argv[1]);
     Json listing;
-    std::ifstream(fixtures / "model_cases.json") >> listing;
+    if (models || refusals) {
+      std::ifstream(fixtures / "model_cases.json") >> listing;
+    }
 
-    run_preprocess(fixtures);
-    for (const Json& entry : listing["cases"]) {
-      try {
-        run_model_case(fixtures, entry);
-      } catch (const std::exception& error) {
-        expect(false, entry["name"].get<std::string>() + ": " + error.what());
+    if (preprocess) {
+      run_preprocess(fixtures);
+    }
+    if (models) {
+      for (const Json& entry : listing["cases"]) {
+        try {
+          run_model_case(fixtures, entry);
+        } catch (const std::exception& error) {
+          expect(false, entry["name"].get<std::string>() + ": " + error.what());
+        }
       }
     }
-    run_refusals(fixtures, listing);
-    run_torch_files(fixtures);
-    for (const std::string& device : devices()) {
-      run_focal(device);
-      run_optimizers(device);
-      run_augment(device);
+    if (refusals) {
+      run_refusals(fixtures, listing);
     }
-    run_trainer(fixtures);
+    if (torch_files) {
+      run_torch_files(fixtures);
+    }
+    for (const std::string& device : devices()) {
+      if (focal) {
+        run_focal(device);
+      }
+      if (optimizers) {
+        run_optimizers(device);
+      }
+      if (augment) {
+        run_augment(device);
+      }
+    }
+    if (trainer) {
+      run_trainer(fixtures);
+    }
   } catch (const std::exception& error) {
     std::cerr << "mic_engine_test: " << error.what() << '\n';
     return 2;
   }
+  const std::string sections = only.empty() ? std::string() : " - sections: " + ran;
   if (failures == 0) {
-    std::cout << std::format("the engine agrees with the Python trainer: {} checks{}\n", checks,
-                             torch::cuda::is_available() ? " (CPU and CUDA)" : " (CPU only)");
+    std::cout << std::format("the engine passed all {} checks{}{}\n", checks,
+                             torch::cuda::is_available() ? " (CPU and CUDA)" : " (CPU only)",
+                             sections);
   } else {
-    std::cout << std::format("{} of {} checks failed\n", failures, checks);
+    std::cout << std::format("{} of {} checks failed{}\n", failures, checks, sections);
   }
   return failures == 0 ? 0 : 1;
 }

@@ -190,6 +190,8 @@ if(MIC_BUILD_TESTS)
     tests/kit/h5w.cpp
     tests/kit/kit.cpp
     tests/kit/lzf.cpp
+    tests/kit/oracle_resize.cpp
+    tests/kit/preprocess_cases.cpp
     tests/kit/snippets.cpp
   )
   target_include_directories(mic_kit PUBLIC src tests)
