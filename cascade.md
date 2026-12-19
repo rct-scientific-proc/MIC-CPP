@@ -231,7 +231,8 @@ proposals alone would find, so one pass gives every threshold's numbers:
 ### Choosing the threshold and the epoch
 
 After each epoch the detector runs over the validation images (the train
-images when no image validates), with a floor of `--floor` (0.05). The
+images when no image validates, or when those that do hold no label), with
+a floor of `--floor` (0.05). The
 threshold is the highest proposal score at which recall reaches
 `--recall-target` (0.98); when no score does, the detector's file records
 the floor as its threshold, and `target_met` false. The best epoch is the one that

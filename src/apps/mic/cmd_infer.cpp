@@ -30,6 +30,7 @@
 #include "h5/h5.h"
 #include "image/image.h"
 #include "metrics/metrics.h"
+#include "util/made_dirs.h"
 #include "util/path.h"
 
 #include <nlohmann/json.hpp>
@@ -88,7 +89,16 @@ std::vector<std::string> gather_images(const std::vector<std::string>& inputs, b
           consider(entry);
         }
       }
-      std::sort(found.begin(), found.end());
+      // In name order, and the same order on every system: Windows parts a
+      // path with a backslash, which sorts after the digits and capitals,
+      // and a slash before them.
+      const auto key = [](std::string name) {
+        std::replace(name.begin(), name.end(), '\\', '/');
+        return name;
+      };
+      std::sort(found.begin(), found.end(), [&key](const std::string& a, const std::string& b) {
+        return key(a) < key(b);
+      });
       paths.insert(paths.end(), found.begin(), found.end());
     } else if (fs::is_regular_file(given, error)) {
       paths.push_back(input);
@@ -280,6 +290,10 @@ int run_infer(const InferOptions& options) {
 
   const fs::path out_dir = util::to_path(
       options.out_dir.empty() ? "inference_" + utc_stamp() : options.out_dir);
+  // Made before the images are scored, so that a folder that cannot be made
+  // is found now and not after the work; taken away again when the run stops
+  // at an image it cannot read, which leaves nothing behind.
+  util::MadeDirectories folder(out_dir);
 
   std::vector<ImageRecord> records;
   records.reserve(paths.size());
@@ -373,9 +387,7 @@ int run_infer(const InferOptions& options) {
   }
 
   // ---- detections.csv ------------------------------------------------------------------
-  // The directory is made only now: a run that stops at an image it cannot
-  // read leaves nothing behind.
-  fs::create_directories(out_dir);
+  folder.keep();
   std::string csv = "image,x,y,w,h,class,score\n";
   std::size_t total_windows = 0;
   std::size_t total_found = 0;
@@ -517,7 +529,10 @@ int run_infer(const InferOptions& options) {
                            {"batch_size", options.batch_size},
                            {"seconds", seconds},
                            {"windows_per_second", rate}};
-  write_text(out_dir / "summary.json", document.dump(1) + "\n");
+  // A path that is not UTF-8 (Linux allows any bytes in a name) goes in with
+  // the bytes JSON cannot hold replaced: the work is not lost to a name.
+  write_text(out_dir / "summary.json",
+             document.dump(1, ' ', false, Json::error_handler_t::replace) + "\n");
 
   std::cout << std::format(
       "\n{} images, {} windows, {} detections, {} images flagged\n"

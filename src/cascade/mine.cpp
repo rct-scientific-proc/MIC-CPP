@@ -6,11 +6,13 @@
 #include "cascade/progress.h"
 #include "cascade/project.h"
 #include "h5/h5.h"
+#include "util/made_dirs.h"
 #include "util/path.h"
 
 #include <algorithm>
 #include <filesystem>
 #include <format>
+#include <fstream>
 #include <iostream>
 #include <limits>
 #include <mutex>
@@ -99,6 +101,23 @@ MineResult run_detect_mine(const MineOptions& o, std::ostream& log) {
   if (o.out.empty()) {
     throw std::invalid_argument("no output file");
   }
+  // The dataset's folder is made, and a file written in it, before anything
+  // is read: a path that cannot be written is found now, not after the
+  // detector has been over every image. A run that stops leaves neither.
+  const fs::path target = util::to_path(o.out);
+  fs::path temporary = target;
+  temporary += ".tmp";
+  util::MadeDirectories folder(target.parent_path());
+  {
+    std::ofstream probe(temporary, std::ios::binary | std::ios::trunc);
+    const bool writable = probe.is_open();
+    probe.close();
+    std::error_code ignored;
+    fs::remove(temporary, ignored);
+    if (!writable) {
+      throw std::runtime_error(std::format("cannot write {}", o.out));
+    }
+  }
   const DetectorFile file = load_detector(o.detector);
   const DetectorMeta& meta = file.meta;
   const Project project = read_project(o.project, o.image_dirs);
@@ -110,12 +129,8 @@ MineResult run_detect_mine(const MineOptions& o, std::ostream& log) {
   const std::size_t n = project.images.size();
   std::vector<Split> split(n);
   std::vector<std::string> unnamed;
-  std::vector<std::string> missing;
   for (std::size_t i = 0; i < n; ++i) {
     const ProjectImage& image = project.images[i];
-    if (image.resolved.empty()) {
-      missing.push_back(image.path);
-    }
     const std::optional<Split> s = meta.split_of(image.path);
     if (s) {
       split[i] = *s;
@@ -135,12 +150,7 @@ MineResult run_detect_mine(const MineOptions& o, std::ostream& log) {
     }
     return text;
   };
-  if (!missing.empty()) {
-    throw ProjectError(std::format(
-        "{}: {} of its images are not where it says, nor beside it, nor in any --images "
-        "folder:{}",
-        project.path, missing.size(), list(missing)));
-  }
+  require_image_files(project);
   if (!unnamed.empty()) {
     throw ProjectError(std::format(
         "{} gives no split for {} of the project's images (it was not trained on them); say "
@@ -224,9 +234,6 @@ MineResult run_detect_mine(const MineOptions& o, std::ostream& log) {
   progress.clear();
 
   // ---- the chips, image by image, into the dataset file -------------------------------
-  const fs::path target = util::to_path(o.out);
-  fs::path temporary = target;
-  temporary += ".tmp";
   const std::int64_t p = meta.pixels;
   const auto chip_bytes = static_cast<std::size_t>(p * p * meta.bands);
   const auto total = static_cast<hsize_t>(result.rows);
@@ -303,7 +310,19 @@ MineResult run_detect_mine(const MineOptions& o, std::ostream& log) {
     fs::remove(temporary, ignored);
     throw;
   }
-  fs::rename(temporary, target);
+  {
+    // The dataset is whole in the temporary file: a target that cannot be
+    // replaced (it is open in another program) must not cost the run.
+    std::error_code error;
+    fs::rename(temporary, target, error);
+    if (error) {
+      folder.keep();
+      throw std::runtime_error(std::format(
+          "cannot put the dataset at {} ({}); it is complete in {} - rename that file",
+          o.out, error.message(), util::to_utf8(temporary)));
+    }
+  }
+  folder.keep();
 
   for (int s = 0; s < 3; ++s) {
     const auto k = static_cast<std::size_t>(s);

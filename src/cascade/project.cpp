@@ -243,6 +243,53 @@ Project read_project(const std::string& path, const std::vector<std::string>& im
   return project;
 }
 
+void require_image_files(const std::string& project_path,
+                         std::span<const ProjectImage* const> images) {
+  std::vector<std::string> missing;
+  for (const ProjectImage* const image : images) {
+    if (image->resolved.empty()) {
+      missing.push_back(image->path);
+    }
+  }
+  if (!missing.empty()) {
+    std::string list;
+    for (std::size_t i = 0; i < missing.size() && i < 5; ++i) {
+      list += "\n  " + missing[i];
+    }
+    if (missing.size() > 5) {
+      list += std::format("\n  and {} more", missing.size() - 5);
+    }
+    throw ProjectError(std::format(
+        "{}: {} of its images are not where it says, nor beside it, nor in any --images "
+        "folder:{}",
+        project_path, missing.size(), list));
+  }
+  // One file under two spellings is still one file.
+  std::map<std::string, const ProjectImage*> by_file;
+  for (const ProjectImage* const image : images) {
+    std::error_code error;
+    const fs::path whole = fs::canonical(util::to_path(image->resolved), error);
+    const std::string key = error ? image->resolved : util::to_utf8(whole);
+    const auto [found, fresh] = by_file.emplace(key, image);
+    if (!fresh && found->second->path != image->path) {
+      throw ProjectError(std::format(
+          "{}: two of its images are found as one file, {}:\n  {}\n  {}\nan image that is "
+          "not where the project says is looked up by its file name alone, which these two "
+          "share; put each where the project names it, or give them different names",
+          project_path, image->resolved, found->second->path, image->path));
+    }
+  }
+}
+
+void require_image_files(const Project& project) {
+  std::vector<const ProjectImage*> images;
+  images.reserve(project.images.size());
+  for (const ProjectImage& image : project.images) {
+    images.push_back(&image);
+  }
+  require_image_files(project.path, images);
+}
+
 std::pair<double, double> label_position(const ProjectImage& image, const Label& label,
                                          std::int64_t width, std::int64_t height) {
   if (image.fractional()) {

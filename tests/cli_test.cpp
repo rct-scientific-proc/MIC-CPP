@@ -2369,6 +2369,31 @@ void check_infer_options(const fs::path& fixtures, const fs::path& out_root,
       fail(std::format("infer -r: three images and a warning expected: {}", trimmed(done.out)));
     }
   }
+  // The order of a tree is the same on every system. A folder "b" and a file
+  // "b0.png" beside it: the folder's files come first, whether the system
+  // parts a path with a slash (before the digits) or a backslash (after).
+  {
+    const fs::path ordered = out_root / "ordered";
+    fs::create_directories(ordered / "b");
+    fs::copy_file(scenes / "scene_0.png", ordered / "b" / "z.png");
+    fs::copy_file(scenes / "scene_0.png", ordered / "b0.png");
+    fs::copy_file(scenes / "scene_0.png", ordered / "a.png");
+    out_dir = out_root / "ordered_out";
+    done = infer({to_utf8(ordered)}, {"-r", "--out-dir", to_utf8(out_dir)});
+    if (done.code != 0) {
+      fail(std::format("infer -r, order: exit {}: {}", done.code, trimmed(done.err)));
+    } else {
+      const Json summary = Json::parse(read_text(out_dir / "summary.json"));
+      std::vector<std::string> names;
+      for (const Json& image : summary.at("images")) {
+        names.push_back(base_name(image.at("path").get<std::string>()));
+      }
+      if (names != std::vector<std::string>{"a.png", "z.png", "b0.png"}) {
+        fail(std::format("infer -r, order: {} (expected a.png, z.png, b0.png)",
+                         join(names, ", ")));
+      }
+    }
+  }
 
   // files and a directory together, in the order given; ground truth, but
   // no windows.h5
@@ -2479,6 +2504,14 @@ void check_infer_options(const fs::path& fixtures, const fs::path& out_root,
     expect_refusal("infer: " + refusal.label, run_mic(with(refusal.arguments, common)),
                    refusal.message);
   }
+
+  // An output folder that cannot be made - here one under a file - is refused
+  // before the images are scored, not after.
+  expect_refusal("infer: an output folder that cannot be made",
+                 run_mic({"infer", checkpoint, scene, "--window-width", "32", "--window-height",
+                          "32", "--stride-x", "32", "--device", "cpu", "--out-dir",
+                          to_utf8(out_root / "five_bands.tif" / "out")}),
+                 "cannot make the folder");
 
   // what the command line itself turns away, before anything is loaded
   const std::vector<std::pair<std::string, std::vector<std::string>>> misuses = {

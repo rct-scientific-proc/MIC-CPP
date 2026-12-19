@@ -58,6 +58,12 @@ void check_options(const TrainOptions& o) {
   if (o.epochs < 1 || o.batch_size < 1 || o.max_proposals < 1) {
     refuse("--epochs, --batch-size and --max-proposals must be at least 1");
   }
+  if (o.tile == 32 && o.batch_size < 2) {
+    // The backbone takes a 32-pixel tile down to one cell, and batch
+    // normalisation cannot train on one value per channel.
+    refuse("--tile 32 needs --batch-size 2 or more: the network's deepest layer sees one cell "
+           "of such a tile, and batch normalisation needs more than one value");
+  }
   if (!(o.lr > 0.0) || o.weight_decay < 0.0) {
     refuse("--lr must be above 0 and --weight-decay at least 0");
   }
@@ -236,25 +242,7 @@ TrainResult run_detect_train(const TrainOptions& o, std::ostream& log) {
                                      project.images[order[i]].path));
     }
   }
-  std::vector<std::string> missing;
-  for (const ProjectImage& image : project.images) {
-    if (image.resolved.empty()) {
-      missing.push_back(image.path);
-    }
-  }
-  if (!missing.empty()) {
-    std::string list;
-    for (std::size_t i = 0; i < missing.size() && i < 5; ++i) {
-      list += "\n  " + missing[i];
-    }
-    if (missing.size() > 5) {
-      list += std::format("\n  and {} more", missing.size() - 5);
-    }
-    throw ProjectError(std::format(
-        "{}: {} of its images are not where it says, nor beside it, nor in any --images "
-        "folder:{}",
-        project.path, missing.size(), list));
-  }
+  require_image_files(project);
   const std::vector<Split> drawn = assign_splits(n, o.split, o.seed);
   std::vector<Split> split(n);
   for (std::size_t i = 0; i < n; ++i) {
@@ -329,9 +317,15 @@ TrainResult run_detect_train(const TrainOptions& o, std::ostream& log) {
   if (train_images.empty()) {
     throw ProjectError(std::format("{}: no image trains", project.path));
   }
-  if (eval_images.empty()) {
-    log << "warning: no image validates: the threshold and the best epoch are chosen on the "
-           "train images\n";
+  // Without a labelled object to find, every epoch scores the same and the
+  // first would be kept as the best.
+  const bool no_objects = result.objects[static_cast<std::size_t>(Split::validate)] == 0;
+  if (eval_images.empty() || no_objects) {
+    log << std::format("warning: {}: the threshold and the best epoch are chosen on the train "
+                       "images\n",
+                       eval_images.empty() ? "no image validates"
+                                           : "the images that validate hold no label");
+    eval_images.clear();
     for (const std::size_t i : train_images) {
       eval_images.push_back(&*ground[i]);
     }
@@ -341,9 +335,14 @@ TrainResult run_detect_train(const TrainOptions& o, std::ostream& log) {
     area += static_cast<double>(std::max(ground[i]->bytes.width * ground[i]->bytes.height,
                                          o.tile * o.tile));
   }
-  const auto tiles_per_epoch = std::max<std::int64_t>(
+  auto tiles_per_epoch = std::max<std::int64_t>(
       static_cast<std::int64_t>(train_images.size()),
       static_cast<std::int64_t>(std::ceil(area / static_cast<double>(o.tile * o.tile))));
+  if (o.tile == 32 && tiles_per_epoch % o.batch_size == 1) {
+    // One 32-pixel tile left over would be a batch batch normalisation
+    // cannot train on (see check_options): it gets company.
+    ++tiles_per_epoch;
+  }
   const std::int64_t steps_per_epoch = (tiles_per_epoch + o.batch_size - 1) / o.batch_size;
   log << std::format("images: {} bands; {} tiles of {} pixels an epoch, {} batches\n", bands,
                      tiles_per_epoch, o.tile, steps_per_epoch);

@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -73,6 +74,16 @@ struct Project {
 // classes or images, a label without a class or a position, a class named
 // hard_negative or listed twice.
 Project read_project(const std::string& path, const std::vector<std::string>& image_dirs = {});
+
+// Throws ProjectError unless each of these images of the project has a file
+// of its own: it lists the ones with none (the first five), and names two
+// found as one file - which is what looking a file up by its name alone does
+// to two images of that name in different folders, and would train one
+// image's labels on the other's pixels.
+void require_image_files(const std::string& project_path,
+                         std::span<const ProjectImage* const> images);
+// The same for every image of the project.
+void require_image_files(const Project& project);
 
 // A label's position in pixels on the image as it was read, width x height.
 std::pair<double, double> label_position(const ProjectImage& image, const Label& label,

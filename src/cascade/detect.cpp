@@ -8,6 +8,7 @@
 #include "engine/scorer.h"
 #include "image/image.h"
 #include "metrics/metrics.h"
+#include "util/made_dirs.h"
 #include "util/path.h"
 
 #include <nlohmann/json.hpp>
@@ -20,6 +21,7 @@
 #include <ostream>
 #include <span>
 #include <stdexcept>
+#include <system_error>
 
 namespace mic::cascade {
 
@@ -123,8 +125,38 @@ DetectResult run_detect(const DetectOptions& o, std::ostream& log) {
                                                            split_name(*o.split), o.detector)
                                              : std::string("to run over")));
     }
+    // Each of them with a file of its own, known before the first is read.
+    std::vector<const ProjectImage*> chosen;
+    for (const Source& source : sources) {
+      chosen.push_back(&source.image);
+    }
+    require_image_files(project.path, chosen);
   } else {
     sources = image_sources(o.images);
+  }
+
+  // The folder for the detections is made, and a file written in it, before
+  // the networks run: a path that cannot be written is found now. The file
+  // itself is written beside its name and renamed, so detections that are
+  // there stay whole until the new ones are.
+  const fs::path out = util::to_path(o.out);
+  fs::path temporary = out;
+  temporary += ".tmp";
+  util::MadeDirectories folder(out.parent_path());
+  const auto write_text = [&](const std::string& text) {
+    std::ofstream stream(temporary, std::ios::binary | std::ios::trunc);
+    stream << text;
+    stream.close();
+    if (!stream) {
+      std::error_code ignored;
+      fs::remove(temporary, ignored);
+      throw std::runtime_error(std::format("cannot write {}", o.out));
+    }
+  };
+  write_text("");
+  {
+    std::error_code ignored;
+    fs::remove(temporary, ignored);
   }
 
   // ---- the two networks ---------------------------------------------------------------
@@ -263,16 +295,17 @@ DetectResult run_detect(const DetectOptions& o, std::ostream& log) {
                           {"detector_file", o.detector},
                           {"classifier_file", o.classifier_path}};
   document["chips"] = std::move(chips);
-  const fs::path out = util::to_path(o.out);
-  if (out.has_parent_path()) {
-    fs::create_directories(out.parent_path());
-  }
+  // A path that is not UTF-8 (Linux allows any bytes in a name) goes in with
+  // the bytes JSON cannot hold replaced: the work is not lost to a name.
+  write_text(document.dump(1, ' ', false, Json::error_handler_t::replace) + "\n");
   {
-    std::ofstream stream(out, std::ios::binary | std::ios::trunc);
-    stream << document.dump(1) << '\n';
-    stream.close();
-    if (!stream) {
-      throw std::runtime_error(std::format("cannot write {}", o.out));
+    std::error_code error;
+    fs::rename(temporary, out, error);
+    folder.keep();
+    if (error) {
+      throw std::runtime_error(std::format(
+          "cannot put the detections at {} ({}); they are complete in {} - rename that file",
+          o.out, error.message(), util::to_utf8(temporary)));
     }
   }
 

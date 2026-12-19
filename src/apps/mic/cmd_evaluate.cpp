@@ -320,7 +320,10 @@ int run_evaluate(const EvaluateOptions& options) {
                            {"threads", options.threads},
                            {"seconds", stats.seconds},
                            {"images_per_second", stats.images_per_second}};
-  write_text(out_dir / "metrics.json", document.dump(1) + "\n");
+  // A path that is not UTF-8 (Linux allows any bytes in a name) goes in with
+  // the bytes JSON cannot hold replaced: the work is not lost to a name.
+  write_text(out_dir / "metrics.json",
+             document.dump(1, ' ', false, Json::error_handler_t::replace) + "\n");
 
   write_predictions(util::to_utf8(out_dir / "predictions.h5"), rows, labels, values, predicted,
                     meta.classes);

@@ -224,6 +224,12 @@ Detector::Loss Detector::train_step(std::span<const std::uint8_t> tiles, std::in
   if (size % 32 != 0 || n < 1) {
     throw std::invalid_argument("tiles must be a multiple of 32 pixels across");
   }
+  if (n == 1 && size == 32) {
+    // The deepest layer has one cell of such a tile: batch normalisation
+    // would be asked for the variance of one value.
+    throw std::invalid_argument("a batch of one 32-pixel tile cannot be trained on: batch "
+                                "normalisation needs more than one value per channel");
+  }
   const std::int64_t cells = size / 4;
   const auto classes = s.options.classes;
   if (tiles.size() != static_cast<std::size_t>(n * size * size * s.options.bands) ||
