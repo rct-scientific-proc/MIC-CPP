@@ -12,7 +12,7 @@ Neither needs the other; the Python programs of the trainer's repository that
 read what `mic` writes, and its converter of old checkpoints, are a
 convenience ([From Python](#from-python)).
 
-**Status: phase 9.** The build, the LibTorch/CUDA link and the training
+**Status: phase 10.** The build, the LibTorch/CUDA link and the training
 primitives are in place (phase 0); a `.h5` dataset is checked against
 `h5_format.md` and read in batches by worker threads (phase 1); a trained
 checkpoint can be loaded and scored on a split with `mic evaluate` (phase 2);
@@ -30,7 +30,11 @@ per trial (phase 7). The CPU presets build and pass the tests on both systems
 (phase 8). `mic` reads PyTorch's `.pth` weights files
 itself, and `mic search` is a hyper-parameter search of its own (phase 9).
 The Python trainer, `train.py`, lives on in its own repository: it has the
-augmentations and plugins `mic train` leaves out.
+augmentations and plugins `mic train` leaves out. A detection cascade finds
+objects in whole images labelled in GeoLabeller: a detector proposes places,
+the proposals are mined into a dataset `mic train` learns to accept or reject,
+and the two together write the file GeoLabeller's Model Review opens
+(phase 10, [cascade.md](cascade.md)).
 
 | Subcommand | What it does |
 |---|---|
@@ -45,6 +49,9 @@ augmentations and plugins `mic train` leaves out.
 | `mic train H5` | Trains ResNet-18/34/50 (or `tiny`, a ResNet-18 at an eighth of the width, for tests) on a dataset file: reach the recall target on the genuine classes, then raise hard-negative specificity at that recall. `--arch`, `--input-size`, `--epochs`, `--batch-size`, `--amp`, `--target-recall`, `--imbalance-ratio`, `--smart`, `--recall-first`, `--ema`, `--augment`, `--crt-epochs`, `--config`, `--resume`, `--dry-run`, `--out-dir`, and the loss and threshold options of `train.py` |
 | `mic search H5` | Trains many runs, each with options drawn from a search space - at random first, then where earlier runs scored well - stops the ones that fall behind, and names the best: `--trials`, `--space`, `--search-seed`, `--startup-trials`, `--no-prune`, `--prune-warmup`, `--prune-startup`, `--keep-checkpoints`, and every option of `mic train` |
 | `mic optimize-h5 IN OUT` | Rewrites a dataset file with contiguous, uncompressed images, carrying everything else in it along: `--resize`, `--compression gzip`, `--gzip-level`, `--drop-removed`, `--sort-split`, `--batch-size`, `--device` |
+| `mic detect-train PROJECT` | Trains the cascade's detector, a CenterNet over a ResNet backbone, on a GeoLabeller project's point labels: `--metres`, `--pixels`, `--arch`, `--object-metres`, `--match-metres`, `--suppress-metres`, `--split`, `--epochs`, `--tile`, `--recall-target`, `--gsd`, `--images`, `--dry-run`, `--out-dir` |
+| `mic detect-mine PROJECT` | Runs the detector over a project and writes a dataset file for `mic train`: what it found, its mistakes as hard negatives, and the objects it missed. `--detector`, `--out`, `--threshold`, `--max-negatives`, `--new-split` |
+| `mic detect` | Runs the detector, then the classifier on a chip round each proposal, over a project or image files, and writes the `detections.json` GeoLabeller's Model Review opens; with a project, scores both against its labels. `--detector`, `--classifier`, `--project`, `--split`, `--gsd`, `--keep-rejected`, `--out` |
 
 ## Dependencies
 
@@ -52,7 +59,7 @@ augmentations and plugins `mic train` leaves out.
 |---|---|
 | LibTorch 2.15.0 | The official prebuilt archive from download.pytorch.org, downloaded by CMake on the first configure |
 | HDF5 (C library only), CLI11, nlohmann-json | vcpkg, versions pinned in `vcpkg.json` |
-| libtiff, libjpeg-turbo, stb_image (reading whole images for `mic infer`) | vcpkg, the same way |
+| libtiff, libjpeg-turbo, stb_image (reading whole images for `mic infer` and the cascade) | vcpkg, the same way |
 
 The LibTorch download is checked against a SHA-256 pinned in
 `cmake/MicLibTorch.cmake` and unpacked into a per-user cache, so it happens once
@@ -976,6 +983,59 @@ so is the first batch's warm-up:
 and preprocesses there, so the two are close in full precision. The rest of the
 difference is the memory layout the network runs in (see Evaluating).
 
+## The detection cascade
+
+`mic infer` slides one classifier over every window of an image. The cascade
+finds objects in whole images with two networks instead: a detector that
+marks where it thinks an object's centre is, tuned to miss as few as it can,
+and a classifier - `mic train`, unchanged - that accepts or rejects a chip
+cut round each mark. Both learn from a GeoLabeller project whose images are
+fully labelled with points. [cascade.md](cascade.md) is the specification:
+every rule below is stated there exactly.
+
+```sh
+mic detect-train survey.geolabel --metres 12 --pixels 24 --out-dir det
+mic detect-mine survey.geolabel --detector det/detector.h5 --out chips.h5
+mic train chips.h5 --out-dir cls
+mic detect --detector det/detector.h5 --classifier cls --project survey.geolabel --split test
+mic detect --detector det/detector.h5 --classifier cls new_scenes/ --gsd 0.5
+```
+
+| Step | What it does | What it writes |
+|---|---|---|
+| `detect-train` | Splits the project's images into train, validate and test as wholes, and resamples each so that `--metres` of ground is `--pixels` pixels. Trains a CenterNet - a heat map of object centres a quarter of the image's size, one map a class, and an offset within each cell - on tiles of the train images, half of them centred near labels. After each epoch it runs over the validation images and keeps the epoch that finds the most objects at the fewest false alarms; the threshold is the highest score at which `--recall-target` (0.98) of the validation objects are found | `detector.h5` (the best epoch), `detector_last.h5`, `metrics.csv`, `splits.json`, `config.json` |
+| `detect-mine` | Runs the detector over every image of the project at `--threshold` (0.1, below the detector's own so that the classifier sees its near misses) and matches its proposals to the labels | A dataset file in `mic`'s format: a chip of every object found, of every mistake (as `hard_negative`) and of every object missed, with each image's split, and where each chip came from |
+| `train` | `mic train`, as for any dataset file | A classifier's run directory |
+| `detect` | The detector's proposals, a chip cut round each, and the classifier's verdict on it by its checkpoint's thresholds | `detections.json`: each accepted proposal's position, class, the detector's and the classifier's scores; `--keep-rejected` adds the rest. With a project, the summary says what the detector alone and the cascade found and missed |
+
+Two rules keep the classifier's chips honest. The detector often puts more
+than one peak on an object; of proposals within `--suppress-metres` (the
+object's size) of each other on the ground, only the highest is kept. And a
+proposal that found no object but lies within `--object-metres` of a label
+is not mined as a hard negative: it sits on an object, off its centre, and a
+chip of it would teach the classifier to reject the objects themselves.
+
+Images are read as `mic infer` reads them, with libtiff for (Geo)TIFFs and
+nothing for map projections: the ground an image covers comes from the
+project (GeoLabeller's geodesic size, or the pixel size of a UTM affine), or
+from `--gsd`. 16-bit and float images are stretched to bytes from their 2nd
+to their 98th percentile, band by band. A project's image that is not where
+it says is looked for beside the project and in each `--images` folder.
+
+On the tests' project - 12 RGB scenes of about 120 m square at 0.4 to 0.6 m a
+pixel, each with 9 objects of three classes and 4 unlabelled look-alikes -
+with the `tiny` networks from random weights, on the CPU with four threads:
+
+| Step | Options | Seconds | Result |
+|---|---|---|---|
+| `detect-train` | `--tile 128 --epochs 40 --batch-size 4 --lr 2e-3` | 7.9 | best epoch 33: 17 of the 18 validation objects found at the floor (0.05), average precision 0.74; 17 of 18 falls short of the 0.98 target, so the threshold is the floor |
+| `detect-mine` | | 0.2 | 146 chips: 96 objects found, 12 missed, 38 mistakes as hard negatives; 21 proposals left out as lying on an object |
+| `train` | `--input-size 32 --epochs 20 --augment hflip --augment vflip --augment rot90` | 2.2 | validation recall and specificity 1.0 |
+| `detect` on the 2 test scenes | | 0.1 | detector alone: 17 of 18 objects, 8.5 false alarms an image; cascade: 15 of 18, 1.0 |
+
+The `cascade_pipeline` test runs exactly this, and holds each step to bounds
+looser than these numbers.
+
 ## Tests
 
 ```sh
@@ -983,7 +1043,7 @@ ctest --test-dir build/<preset>
 ```
 
 Everything is C++ and nothing runs Python. `ctest` first runs
-`make_fixtures`, which writes the files the tests read, and then the thirteen
+`make_fixtures`, which writes the files the tests read, and then the fifteen
 tests.
 
 `mic_make_fixtures DIR` writes every file a test reads and, beside it, what
@@ -1010,6 +1070,7 @@ pass whatever `mic` did.
 | `torch` | A ResNet-18 as torchvision initialises it, saved as a PyTorch state dict through LibTorch and as a weights file with a self-test; and the eight small PyTorch files of [tests/data/torch](tests/data/torch/README.md), which only Python can write and which are kept in the repository. |
 | `models` | Five small networks trained by `mic train` on datasets they can learn, a few seconds each: ResNet-18, ResNet-50 and `tiny`; RGB, grey and four bands; uint8, uint16, float16 and float32; native and resized inputs; per-class thresholds, confidence weights and class rescue. Each checkpoint carries a self-test whose logits the kit's own network computed from real test rows. For `mic infer`, scenes tiled from test snippets in PNG, TIFF and BMP, with ground truth. This is the one group that runs `mic`: the networks are inputs to the tests, and the answers about them are still the kit's. |
 | `preprocess` | 144 batches of stored images, each with the tensor preprocessing must make of it: every pixel type and band count; enlarged, reduced, along one axis or not resized; with and without ImageNet normalisation. |
+| `cascade` | Two GeoLabeller projects and their GeoTIFFs. `learn`: 12 RGB scenes with 9 labelled objects of three classes each, 4 unlabelled look-alikes, and labels `mic` must leave out (rejected, of a class the project does not list), drawn for the cascade to learn in seconds. `edge`: 20 small images, one for each way an image is found (as named, under the project's folder, by name beside it, in an `--images` folder), each source of its ground (geodesic size, UTM affine north and south, `--gsd` for the rest), 16-bit and float pixels, labels as fractions and as pixels. Two projects `mic` must refuse. `cascade_cases`: what the stretch, the splits, the Gaussian radius, chips, the detector's targets, its proposals and their thinning, matching, the numbers at every threshold and mining give for made-up inputs. |
 
 | Test | What it checks |
 |---|---|
@@ -1019,13 +1080,15 @@ pass whatever `mic` did.
 | `checkpoint` | The five checkpoints `mic train` wrote, read against the kit's own reading of them: the metadata, every tensor, the parameter count. Files written and read back, every malformed file refused with its message, run-directory lookup, the converter named for a run that holds only a PyTorch file. |
 | `image` | The image reader: the 33 files pixel for pixel (JPEG within the error its encoder and decoder make, CMYK within a few levels), about thirty TIFFs the test writes itself with libtiff in the forms it has not seen yet (tiles, separate planes, up to eight bands, signed and 32/64-bit samples, floats, min-is-white, BigTIFF, Zstandard), files that are not images, names outside ASCII, and how a scene is fitted to a model's bands. |
 | `detect` | Window grids, decisions, detections, ground-truth scoring and the analytics over all windows on the 7 cases, scores and thresholds exactly; ground-truth files that are broken, empty or ambiguous. |
-| `engine` | Preprocessing on the 144 cases in both memory layouts, against the kit's resize. Weights loaded into the C++ networks, and the probabilities of the five networks against the kit's network, on the CPU and on CUDA. PyTorch state dicts through `mic`'s own reader: the ResNet-18 file against the kit's weights file of the same tensors bit for bit, the small files' values by formula under the three pickle protocols, files written by LibTorch's pickler for the three architectures (also with a `module.` prefix, nested in a dict, under a name outside ASCII), and twelve files refused, each by name - three of them made in the test by writing a good archive anew with a change: the mark of a big-endian machine, and two tensors under one name, beside the same two under two names. The focal loss against its formula worked in double precision for every option, and at logits of +-200; the SGD stepper against LibTorch's own; AdamW and SGD rebuilt from their saved state carrying on bit for bit; the gradient scaler put back. The augmentations against flips and quarter turns made the plain way: rotations by 0, 90, 180 and 270 degrees, a plane turned by 30 degrees on an input that is not square, angles on both sides of zero, how often each is chosen, untouched samples bit for bit, the same choices for the same seed, epoch and batch. A trainer's averaged weights against the update rule step by step, a frozen backbone, a fresh final layer, a reset optimizer, and the weighted loss against the samples' own losses. `mic_engine_test DIR SECTION` runs one section. |
+| `cascade` | The cascade's rules against the kit's: both projects read (each image's file, labels, counts left out, ground, resampled size at five scales, the resampled image and its labels), the refusals, the stretch of 16-bit and float bands, 23 split draws, the Gaussian radius, chips mirrored past the edges, the detector's targets, proposals decoded and thinned, what each proposal finds, recall, false alarms and average precision at every threshold, the threshold for a recall target, and the rows mining makes - positions and pixels exactly. Nothing trains. |
+| `engine` | Preprocessing on the 144 cases in both memory layouts, against the kit's resize. Weights loaded into the C++ networks, and the probabilities of the five networks against the kit's network, on the CPU and on CUDA. PyTorch state dicts through `mic`'s own reader: the ResNet-18 file against the kit's weights file of the same tensors bit for bit, the small files' values by formula under the three pickle protocols, files written by LibTorch's pickler for the three architectures (also with a `module.` prefix, nested in a dict, under a name outside ASCII), and twelve files refused, each by name - three of them made in the test by writing a good archive anew with a change: the mark of a big-endian machine, and two tensors under one name, beside the same two under two names. The focal loss against its formula worked in double precision for every option, and at logits of +-200; the SGD stepper against LibTorch's own; AdamW and SGD rebuilt from their saved state carrying on bit for bit; the gradient scaler put back. The augmentations against flips and quarter turns made the plain way: rotations by 0, 90, 180 and 270 degrees, a plane turned by 30 degrees on an input that is not square, angles on both sides of zero, how often each is chosen, untouched samples bit for bit, the same choices for the same seed, epoch and batch. A trainer's averaged weights against the update rule step by step, a frozen backbone, a fresh final layer, a reset optimizer, and the weighted loss against the samples' own losses. The cascade's detector: its layers by name, the heat head's starting prior, an image padded to a multiple of 32, one band and four, a classifier's weights in its backbone, and training steps that must lower both losses. `mic_engine_test DIR SECTION` runs one section. |
 | `fixtures` | The command line in-process: `mic validate` and `mic readbench` over every dataset file. Counts, image format and checksums must be the kit's through both read paths and several thread and batch settings, and every broken file must be refused with its message. |
 | `evaluate` | The command line in-process: `mic ckptinfo --verify` and `mic evaluate` over the five networks. The self-test rows must get the probabilities of the kit's network, which covers the whole path from the file to the softmax; every decision, the confusion matrix, recalls, specificity, ROC areas, calibration and recall by confidence must be what the kit works out from the probabilities `mic` wrote. On CUDA the same, in full and mixed precision, with the probabilities held to looser bounds. Then the options and eight refusals (wrong classes, wrong bands, a weights file, an unconverted run, ...). |
 | `infer` | The command line in-process: `mic infer` over the scenes of the model cases, with their ground truth. The window grid, decisions, detections, ground-truth scores and analytics must be what the kit works out from the window probabilities `mic` wrote. A window that lies exactly on a snippet must get the probabilities `mic evaluate` gives that row, and for the `tiny` network a few windows straddling snippets those of the kit's network. The two networks no scene file can hold (float pixels, four bands) run over a TIFF mosaic of their snippets. Then `--grayscale`, the options (directories, `-r`, `--windows`, the default output directory) and the refusals. |
 | `train` | The parts first: the random generator against its published values, the miner, the capped and the class-balanced draw (budgets, the random share, repeated classes, the same draw for the same seed on every platform), a draw turned into rows, labels and loss weights, the learning-rate schedule, the controller through scripted cycles (every decision, the snapshots it keeps, class rescue, its record written and read back from the start, the middle of a cycle and the ceiling), the two ends of the pressure, the option table with the `--smart` and `--recall-first` presets, config files. Then `mic train` in-process, about 115 short runs on the CPU, nearly all of the `tiny` network: everything a run prints and writes, `result.json` against the run's own files, a dry run that must write nothing, the checkpoints through `mic ckptinfo --verify` and `mic evaluate`, a network that learns its dataset (its validation ROC area well above the first epoch's), the planted look-alikes at the head of the mined list, a run stopped and resumed against the same run left alone (logs, mined list, weights and optimizer state identical), starting weights (a file, a PyTorch state dict, a checkpoint, the order of the lookup, four bands, the bias, and one short ResNet-18 run from a PyTorch state dict whose every kernel must be the kit's weights file's), every loss option moving the first epoch's loss the way it should, per-class thresholds, SGD, config precedence and a `train.py` config, early stopping replayed from the run's own log. Then what steers a run: the ramp and a smart run replayed from their own logs by a controller in the test (the rate, pressure, loss weight, ratio and event of every epoch), a rewind to the milestone and the ceiling after it, class rescue reaching the loss weights and the draw, averaged weights in validation and in the checkpoints, a frozen backbone whose weights must not move and must move once released, classifier re-training in each of its forms (the checkpoint it starts on, a new optimizer, the class weights, logit offset, mined draw and averaging it puts aside, its own rate, a fresh final layer, done again after another main epoch), augmentations, and confidence weights from the file's column - all but the last also stopped and resumed against the run left alone. About 67 refusals, each of which must leave nothing behind. On CUDA: mixed precision, the scaler in the checkpoint, a resume, and a smart run with averaging, augmentations and re-training at once. The counts, class names and planted rows the runs are held to are read from the kit's `model_cases.json` and `train_cases.json`. `mic_train_test DIR SECTION...` runs those sections. |
 | `search` | The parts first: the space file (what it may say, read back as written, 32 refusals), draws before any trial has scored (in range, on the steps, the end values as often as the others, evenly in the logarithm, the same for the same seed and trial), draws once trials have scored (on functions with a known best point they gather round it - a number, a logarithmic one, a choice, stepped whole numbers, all four at once - and beat random draws; the best tenth of the trials lead the draw, whatever order they ran in, and never more than 25 of them), the stopping rule case by case. Then the hook a run offers a search, through `train::run` itself: every epoch reported as `metrics.csv` has it, a run stopped where it is told with its files complete and the epochs before it unchanged, no checkpoint to resume from, classifier re-training left out. Then `mic search` in-process on the CPU. A study over a learning rate that learns and one that does not, in an order that forces a stop whichever way they differ: every draw must be the sampler's for the study's own record and every stop the rule's for its own scores, the folders, logs and tables the ones the record names, the weights kept for the best trial alone. A study whose scores are fixed by its options, so that which trials are stopped, and after which epoch, is known beforehand: two of six are, the stopped ones count when the next point is drawn, and `--no-prune`, `--prune-warmup` and `--prune-startup` each change the outcome as they should; a trial of a study carried on is stopped by the scores of the trials before it, read back from the study file. A study run in two goes against the sampler, the command it names for the best trial run and compared, a trial the search was stopped in run again at the point the record holds for it, study files it did not write refused and left alone. What wins between command line, space, config file and defaults; trials that fail, and five in a row; about thirty refusals, none of which leaves a folder; `--dry-run`. `mic_search_test DIR SECTION` runs one section. |
 | `optimize` | The command line in-process: `mic optimize-h5` over every valid dataset file, plain and with `--drop-removed --sort-split`. The output must hold the rows, counts and image checksum the kit computed for the input, read straight from the file, and everything else in the input is walked and looked up in the output. Twenty sets of options, dataset by dataset; resized images against the kit's resize, rounded as their type is, on the CPU and on CUDA. Then gzip, sizes, names outside ASCII, the `.part` file, and about forty refusals, each of which must leave nothing behind. |
+| `cascade_pipeline` | The cascade end to end, in-process on the CPU: `mic detect-train` refusing the kit's two projects, six bad `--split` values and a bad `--tile`; a dry run over the `edge` project, which must find every image and report its resampled size. Then the `learn` project through `detect-train`, `detect-mine`, `train` and `detect`: the files each leaves, the splits the kit gives, a detector that finds at least 80 % of the validation objects with an average precision of 0.5 or more, a mined file `mic validate` accepts with every labelled object in it once, a cascade with fewer false alarms than its detector that still finds two thirds of the test objects, `detections.json` rounded as GeoLabeller rounds; detector and classifier files each refused where the other belongs. |
 
 A whole `ctest` run, with the test files written afresh, takes about two
 minutes on Windows and under a minute on Linux, on a desktop with 20 hardware
@@ -1033,9 +1096,10 @@ threads and an RTX 4070; a CUDA build adds 20 to 30 s for the same checks on
 the GPU. Writing the files is 40 s of that on Windows and 20 s on Linux,
 most of it training the ResNet-50 case, and a build whose files are already
 written skips it. The longest tests are `train` (40 s on Windows, 12 s on
-Linux) and `engine` (15 s and 5 s). `train` and `search` run LibTorch on two
-threads and on one: their networks are too small to share among more, and a
-larger pool spends its time handing work between threads.
+Linux), `engine` (15 s and 5 s) and `cascade_pipeline` (11 s on Windows).
+`train`, `search` and `cascade_pipeline` run LibTorch on two threads, one and
+four: their networks are too small to share among more, and a larger pool
+spends its time handing work between threads.
 
 ## A folder that runs on its own
 
@@ -1091,8 +1155,13 @@ src/engine/    everything that includes LibTorch: ResNet, autocast and
                validation, the averaged weights, the bench loop, loading
                weights, reading PyTorch state dicts, preprocessing, inference
                over a dataset split and over windows cut from an image, batch
-               resizing
+               resizing, the cascade's detector
 src/util/      UTF-8 paths, text padding, digit grouping, the random generator
+src/cascade/   the detection cascade: GeoLabeller projects, the ground
+               scale and the pixels (stretch, resampling, chips, splits), the
+               detector's targets and proposals, matching and its numbers,
+               the detector's file, and detect-train, detect-mine and detect;
+               LibTorch only through src/engine
 src/apps/mic/  the CLI: cli.cpp parses, one cmd_*.cpp per group of
                subcommands, main.cpp is a few lines
 tools/         pt_to_mic.py, the checkpoint converter (Python, run by hand)
