@@ -27,6 +27,9 @@ namespace {
 
 namespace fs = std::filesystem;
 
+// The chips that go from their file to the dataset at a time.
+constexpr std::size_t kStepBytes = std::size_t{64} << 20;
+
 // One chip to cut.
 struct Row {
   double x = 0.0;  // where it is cut, in pixels of the resampled image
@@ -49,6 +52,61 @@ h5::Datatype bool_type(hid_t base) {
   }
   return type;
 }
+
+// The chips on their way to the dataset. How many rows it has is known only
+// once the detector has been over every image, and its images are one block
+// of that size: the chips wait in a file beside it, cut while their image is
+// in memory, so that no image is read a second time. The file goes with the
+// object.
+class Spool {
+ public:
+  explicit Spool(fs::path path)
+      : path_(std::move(path)), out_(path_, std::ios::binary | std::ios::trunc) {
+    if (!out_) {
+      throw std::runtime_error(std::format("cannot write {}", util::to_utf8(path_)));
+    }
+  }
+  ~Spool() {
+    out_.close();
+    in_.close();
+    std::error_code ignored;
+    fs::remove(path_, ignored);
+  }
+  Spool(const Spool&) = delete;
+  Spool& operator=(const Spool&) = delete;
+
+  void write(std::span<const std::uint8_t> bytes) {
+    out_.write(reinterpret_cast<const char*>(bytes.data()),
+               static_cast<std::streamsize>(bytes.size()));
+    if (!out_) {
+      throw std::runtime_error(std::format(
+          "cannot write {} (the chips on their way to the dataset): is the disk full?",
+          util::to_utf8(path_)));
+    }
+  }
+
+  // After the last write, before the first read.
+  void rewind() {
+    out_.close();
+    in_.open(path_, std::ios::binary);
+    if (out_.fail() || !in_) {
+      throw std::runtime_error(std::format("cannot read {} back", util::to_utf8(path_)));
+    }
+  }
+
+  // The next bytes, in the order they were written.
+  void read(std::span<std::uint8_t> bytes) {
+    in_.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    if (in_.gcount() != static_cast<std::streamsize>(bytes.size())) {
+      throw std::runtime_error(std::format("cannot read {} back", util::to_utf8(path_)));
+    }
+  }
+
+ private:
+  fs::path path_;
+  std::ofstream out_;
+  std::ifstream in_;
+};
 
 }  // namespace
 
@@ -167,11 +225,16 @@ MineResult run_detect_mine(const MineOptions& o, std::ostream& log) {
   log << std::format("chips: {} pixels over {} m; a proposal finds an object within {} m\n",
                      meta.pixels, meta.metres, meta.match_metres);
 
-  // ---- the detector over every image: which chips to cut ------------------------------
+  // ---- the detector over every image: which chips to cut, and the chips ----------------
   ProgressLine progress(o.progress);
   MineResult result;
   result.images = static_cast<std::int64_t>(n);
   std::vector<std::vector<Row>> rows(n);
+  const auto chip_bytes = static_cast<std::size_t>(meta.pixels * meta.pixels * meta.bands);
+  fs::path waiting = target;
+  waiting += ".chips.tmp";
+  Spool spool(waiting);
+  std::vector<std::uint8_t> chips;
   for (std::size_t i = 0; i < n; ++i) {
     progress.show(std::format("  detecting {}/{}", i + 1, n));
     const ProjectImage& image = project.images[i];
@@ -230,12 +293,19 @@ MineResult run_detect_mine(const MineOptions& o, std::ostream& log) {
     }
     result.mistakes_dropped += unmatched - mistakes;
     result.rows += static_cast<std::int64_t>(rows[i].size());
+    if (!rows[i].empty()) {
+      chips.assign(chip_bytes * rows[i].size(), 0);
+      for (std::size_t r = 0; r < rows[i].size(); ++r) {
+        cut_chip_into(ground.bytes, rows[i][r].x, rows[i][r].y, meta.pixels,
+                      std::span(chips).subspan(r * chip_bytes, chip_bytes));
+      }
+      spool.write(chips);
+    }
   }
   progress.clear();
 
-  // ---- the chips, image by image, into the dataset file -------------------------------
+  // ---- the chips and what is known of each, into the dataset file ---------------------
   const std::int64_t p = meta.pixels;
-  const auto chip_bytes = static_cast<std::size_t>(p * p * meta.bands);
   const auto total = static_cast<hsize_t>(result.rows);
   std::vector<std::uint16_t> labels;
   std::vector<std::int8_t> gt;
@@ -270,22 +340,15 @@ MineResult run_detect_mine(const MineOptions& o, std::ostream& log) {
         h5::create_dataset(f, "images", H5T_STD_U8LE,
                            {total, static_cast<hsize_t>(p), static_cast<hsize_t>(p),
                             static_cast<hsize_t>(meta.bands)});
-    hsize_t written = 0;
-    std::vector<std::uint8_t> chips;
-    for (std::size_t i = 0; i < n; ++i) {
-      if (rows[i].empty()) {
-        continue;
-      }
-      progress.show(std::format("  cutting chips {}/{}", i + 1, n));
-      const GroundImage ground =
-          load_ground_image(project.images[i], meta.metres, meta.pixels, o.gsd);
-      chips.assign(chip_bytes * rows[i].size(), 0);
-      for (std::size_t r = 0; r < rows[i].size(); ++r) {
-        cut_chip_into(ground.bytes, rows[i][r].x, rows[i][r].y, p,
-                      std::span(chips).subspan(r * chip_bytes, chip_bytes));
-      }
-      h5::write_rows(images, written, rows[i].size(), H5T_NATIVE_UINT8, chips.data());
-      written += rows[i].size();
+    spool.rewind();
+    const hsize_t step = std::max<std::size_t>(1, kStepBytes / chip_bytes);
+    chips.resize(static_cast<std::size_t>(std::min(step, total)) * chip_bytes);
+    for (hsize_t written = 0; written < total;) {
+      const hsize_t count = std::min(step, total - written);
+      progress.show(std::format("  writing chips {}/{}", written + count, total));
+      spool.read(std::span(chips.data(), static_cast<std::size_t>(count) * chip_bytes));
+      h5::write_rows(images, written, count, H5T_NATIVE_UINT8, chips.data());
+      written += count;
     }
     progress.clear();
     h5::write_dataset(f, "labels", H5T_STD_U16LE, H5T_NATIVE_UINT16, {total}, labels.data());

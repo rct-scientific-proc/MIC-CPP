@@ -379,7 +379,17 @@ void check_pipeline(const fs::path& fixtures, const Json& cases, const fs::path&
   if (!ran("detect-mine", mined)) {
     return;
   }
-  expect(!fs::exists(chips + ".tmp"), "detect-mine left its temporary file");
+  {
+    // The dataset and nothing else: not the file it is written under, nor
+    // the one the chips wait in.
+    std::vector<std::string> left;
+    for (const fs::directory_entry& entry : fs::directory_iterator(scratch / "mined")) {
+      left.push_back(to_utf8(entry.path().filename()));
+    }
+    expect(left == std::vector<std::string>{"chips.h5"},
+           std::format("detect-mine left {} files in its folder, not the dataset alone",
+                       left.size()));
+  }
   ran("validate the mined dataset", run_mic({"validate", chips}));
   {
     h5::quiet_errors();
@@ -601,6 +611,23 @@ void check_pipeline(const fs::path& fixtures, const Json& cases, const fs::path&
     expect(read_text(detections) == before && !fs::exists(detections.string() + ".tmp"),
            "a refused detect changed the detections that were there");
     expect(!fs::exists(fresh.parent_path()), "a refused detect left the folder it made");
+  }
+  // An image that is there and is no image stops detect-mine part of the way
+  // through, with chips of the images before it already cut: nothing is left.
+  {
+    Json broken = Json::parse(read_text(fixtures / learn.at("file").get<std::string>()));
+    const std::size_t last = broken.at("images").size() - 1;
+    const fs::path not_an_image = scratch / "broken" / "not_an_image.tif";
+    write_text(not_an_image, "no image at all\n");
+    broken["images"][last]["path"] = to_utf8(not_an_image);
+    const fs::path broken_file = scratch / "broken" / "learn.geolabel";
+    write_text(broken_file, broken.dump(1));
+    const fs::path out = scratch / "stopped" / "chips.h5";
+    const Run refused = run_mic(args({"detect-mine", to_utf8(broken_file), "--detector", detector,
+                                      "--new-split", "test", "--out", to_utf8(out)}));
+    expect_refusal("detect-mine with a file that is no image", refused, "not_an_image.tif");
+    expect(!fs::exists(out.parent_path()),
+           "detect-mine stopped at a file that is no image left its folder or files behind");
   }
 }
 
