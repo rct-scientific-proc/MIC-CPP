@@ -206,6 +206,9 @@ if(MIC_BUILD_TESTS)
   # tests/kit: writing the test files, and the plain-code answers the tests
   # are checked against. It shares no code with mic but the HDF5 handles.
   add_library(mic_kit STATIC
+    tests/kit/cascade_cases.cpp
+    tests/kit/cascade_fixtures.cpp
+    tests/kit/cascade_projects.cpp
     tests/kit/datasets.cpp
     tests/kit/detect_cases.cpp
     tests/kit/h5w.cpp
@@ -215,6 +218,7 @@ if(MIC_BUILD_TESTS)
     tests/kit/metric_cases.cpp
     tests/kit/model_data.cpp
     tests/kit/net_file.cpp
+    tests/kit/oracle_cascade.cpp
     tests/kit/oracle_detect.cpp
     tests/kit/oracle_image.cpp
     tests/kit/oracle_metrics.cpp
