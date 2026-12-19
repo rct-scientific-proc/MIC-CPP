@@ -15,48 +15,136 @@ namespace {
 // Nearest whole number, a half to the even one (the default rounding mode).
 double round_even(double value) { return std::nearbyint(value); }
 
+// Where the p-th percentile of n sorted values lies: between the values at
+// `below` and `above`, `fraction` of the way from the first.
+struct Rank {
+  std::size_t below = 0;
+  std::size_t above = 0;
+  double fraction = 0.0;
+};
+
+Rank rank_of(std::size_t n, double p) {
+  const double position = p / 100.0 * static_cast<double>(n - 1);
+  Rank rank;
+  rank.below = static_cast<std::size_t>(std::floor(position));
+  rank.above = std::min(rank.below + 1, n - 1);
+  rank.fraction = position - static_cast<double>(rank.below);
+  return rank;
+}
+
+// numpy's lerp: a + (b - a) * t, and b - (b - a) * (1 - t) past the middle.
+double between(double a, double b, double fraction) {
+  const double difference = b - a;
+  return fraction >= 0.5 ? b - difference * (1.0 - fraction) : a + difference * fraction;
+}
+
+// The level of a value that is not NaN, for the band's two percentiles.
+std::uint8_t level_of(double v, double lo, double hi) {
+  if (!(hi > lo)) {
+    return v <= lo ? 0 : 255;
+  }
+  const double level = round_even(255.0 * (v - lo) / (hi - lo));
+  return static_cast<std::uint8_t>(std::clamp(level, 0.0, 255.0));
+}
+
+struct Limits {
+  double lo = 0.0;
+  double hi = 0.0;
+};
+
+// The 2nd and 98th percentiles of the values (not empty, none NaN), which
+// are left in another order. Four of the sorted values decide the two, and
+// they are found without sorting the rest: the value at a rank by
+// selection, the one after it as the least of those above.
+Limits limits_of(std::vector<double>& values) {
+  const std::size_t n = values.size();
+  if (n < 16) {
+    std::sort(values.begin(), values.end());
+    return {percentile(values, 2.0), percentile(values, 98.0)};
+  }
+  // From 3 values on: low.above = low.below + 1 <= high.below, and
+  // high.above = high.below + 1.
+  const Rank low = rank_of(n, 2.0);
+  const Rank high = rank_of(n, 98.0);
+  const auto begin = values.begin();
+  const auto at = [&](std::size_t rank) { return begin + static_cast<std::ptrdiff_t>(rank); };
+  std::nth_element(begin, at(high.below), values.end());
+  const double high_below = values[high.below];
+  const double high_above = *std::min_element(at(high.above), values.end());
+  if (low.above < high.below) {
+    std::nth_element(begin, at(low.above), at(high.below));
+  }
+  const double low_above = values[low.above];
+  const double low_below = *std::max_element(begin, at(low.above));
+  return {between(low_below, low_above, low.fraction),
+          between(high_below, high_above, high.fraction)};
+}
+
+// A band of 16-bit values, every `step`-th of `source` (native byte order),
+// into every `step`-th byte of out: stretch_band's rule, with the two
+// percentiles read off a count of each value and each value's level worked
+// out once.
+void stretch_uint16(const std::byte* source, std::size_t pixels, std::size_t step,
+                    std::uint8_t* out) {
+  constexpr std::size_t kValues = 65536;
+  std::vector<std::size_t> counts(kValues, 0);
+  for (std::size_t i = 0; i < pixels; ++i) {
+    std::uint16_t value = 0;
+    std::memcpy(&value, source + i * step * sizeof value, sizeof value);
+    ++counts[value];
+  }
+  // The sorted value at each of the four ranks, which come in rising order.
+  const Rank low = rank_of(pixels, 2.0);
+  const Rank high = rank_of(pixels, 98.0);
+  const std::array<std::size_t, 4> ranks{low.below, low.above, high.below, high.above};
+  std::array<double, 4> found{};
+  std::size_t value = 0;
+  std::size_t passed = counts[0];  // how many values are at most `value`
+  for (std::size_t k = 0; k < ranks.size(); ++k) {
+    while (passed <= ranks[k]) {
+      passed += counts[++value];
+    }
+    found[k] = static_cast<double>(value);
+  }
+  const double lo = between(found[0], found[1], low.fraction);
+  const double hi = between(found[2], found[3], high.fraction);
+  std::vector<std::uint8_t> levels(kValues);
+  for (std::size_t v = 0; v < kValues; ++v) {
+    levels[v] = counts[v] == 0 ? std::uint8_t{0} : level_of(static_cast<double>(v), lo, hi);
+  }
+  for (std::size_t i = 0; i < pixels; ++i) {
+    std::uint16_t stored = 0;
+    std::memcpy(&stored, source + i * step * sizeof stored, sizeof stored);
+    out[i * step] = levels[stored];
+  }
+}
+
 }  // namespace
 
 double percentile(std::span<const double> sorted, double p) {
   if (sorted.empty()) {
     return std::numeric_limits<double>::quiet_NaN();
   }
-  const double position = p / 100.0 * static_cast<double>(sorted.size() - 1);
-  const auto below = static_cast<std::size_t>(std::floor(position));
-  const std::size_t above = std::min(below + 1, sorted.size() - 1);
-  const double fraction = position - static_cast<double>(below);
-  // numpy's lerp: a + (b - a) * t, and b - (b - a) * (1 - t) past the middle.
-  const double a = sorted[below];
-  const double b = sorted[above];
-  const double difference = b - a;
-  return fraction >= 0.5 ? b - difference * (1.0 - fraction) : a + difference * fraction;
+  const Rank rank = rank_of(sorted.size(), p);
+  return between(sorted[rank.below], sorted[rank.above], rank.fraction);
 }
 
 void stretch_band(std::span<const double> values, std::span<std::uint8_t> out) {
-  std::vector<double> sorted;
-  sorted.reserve(values.size());
+  std::vector<double> present;
+  present.reserve(values.size());
   for (const double value : values) {
     if (!std::isnan(value)) {
-      sorted.push_back(value);
+      present.push_back(value);
     }
   }
-  if (sorted.empty()) {
+  if (present.empty()) {
     std::fill(out.begin(), out.end(), std::uint8_t{0});
     return;
   }
-  std::sort(sorted.begin(), sorted.end());
-  const double lo = percentile(sorted, 2.0);
-  const double hi = percentile(sorted, 98.0);
+  const Limits limits = limits_of(present);
   for (std::size_t i = 0; i < values.size(); ++i) {
     const double v = values[i];
-    if (std::isnan(v)) {
-      out[i] = 0;
-    } else if (!(hi > lo)) {
-      out[i] = v <= lo ? 0 : 255;
-    } else {
-      const double level = round_even(255.0 * (v - lo) / (hi - lo));
-      out[i] = static_cast<std::uint8_t>(std::clamp(level, 0.0, 255.0));
-    }
+    out[i] = std::isnan(v) ? std::uint8_t{0} : level_of(v, limits.lo, limits.hi);
   }
 }
 
@@ -69,20 +157,23 @@ Bytes to_bytes(const image::Scene& scene) {
     std::memcpy(bytes.values.data(), scene.pixels.data(), bytes.values.size());
     return bytes;
   }
+  if (pixels == 0) {
+    return bytes;
+  }
+  if (scene.type == data::PixelType::uint16) {
+    for (std::size_t c = 0; c < channels; ++c) {
+      stretch_uint16(scene.pixels.data() + c * sizeof(std::uint16_t), pixels, channels,
+                     bytes.values.data() + c);
+    }
+    return bytes;
+  }
   std::vector<double> band(pixels);
   std::vector<std::uint8_t> stretched(pixels);
   for (std::size_t c = 0; c < channels; ++c) {
     for (std::size_t i = 0; i < pixels; ++i) {
-      const std::size_t at = i * channels + c;
-      if (scene.type == data::PixelType::uint16) {
-        std::uint16_t value = 0;
-        std::memcpy(&value, scene.pixels.data() + at * sizeof value, sizeof value);
-        band[i] = value;
-      } else {
-        float value = 0.0F;
-        std::memcpy(&value, scene.pixels.data() + at * sizeof value, sizeof value);
-        band[i] = value;
-      }
+      float value = 0.0F;
+      std::memcpy(&value, scene.pixels.data() + (i * channels + c) * sizeof value, sizeof value);
+      band[i] = value;
     }
     stretch_band(band, stretched);
     for (std::size_t i = 0; i < pixels; ++i) {

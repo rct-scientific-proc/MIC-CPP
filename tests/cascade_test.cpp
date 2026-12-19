@@ -24,6 +24,7 @@
 #include "h5/h5.h"
 #include "image/image.h"
 #include "util/path.h"
+#include "util/rng.h"
 
 #include <nlohmann/json.hpp>
 
@@ -32,6 +33,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <exception>
 #include <filesystem>
 #include <format>
@@ -330,6 +332,112 @@ void check_stretch(const fs::path& fixtures, const h5::File& h5, const Json& cas
     const cascade::Bytes bytes = cascade::to_bytes(scene);
     expect(bytes.values == expected, name + ": the file read and turned to bytes");
   }
+}
+
+// The stretch finds its two percentiles without sorting the band, and for
+// 16-bit values from a count of each: both must give, byte for byte, what
+// the rule says worked out the long way - sort, two percentiles, the formula.
+void check_stretch_shortcuts() {
+  const auto plain = [](const std::vector<double>& band) {
+    std::vector<double> sorted;
+    for (const double v : band) {
+      if (!std::isnan(v)) {
+        sorted.push_back(v);
+      }
+    }
+    std::sort(sorted.begin(), sorted.end());
+    std::vector<std::uint8_t> out(band.size(), 0);
+    if (sorted.empty()) {
+      return out;
+    }
+    const double lo = cascade::percentile(sorted, 2.0);
+    const double hi = cascade::percentile(sorted, 98.0);
+    for (std::size_t i = 0; i < band.size(); ++i) {
+      const double v = band[i];
+      if (std::isnan(v)) {
+        out[i] = 0;
+      } else if (!(hi > lo)) {
+        out[i] = v <= lo ? 0 : 255;
+      } else {
+        out[i] = static_cast<std::uint8_t>(
+            std::clamp(std::nearbyint(255.0 * (v - lo) / (hi - lo)), 0.0, 255.0));
+      }
+    }
+    return out;
+  };
+  mic::util::Rng rng(0x57E7C4ULL);
+  // How a band's values are spread: `kind` picks one of the awkward ways.
+  const auto value = [&](int kind) {
+    switch (kind) {
+      case 0:
+        return std::floor(rng.uniform() * 65536.0);  // every level
+      case 1:
+        return std::floor(rng.uniform() * 4.0) * 1000.0;  // four values, many ties
+      case 2:
+        return 1234.0;  // one value
+      case 3:
+        return rng.uniform() < 0.97 ? 40000.0 : std::floor(rng.uniform() * 65536.0);
+      default:
+        return std::floor(1000.0 + rng.uniform() * rng.uniform() * 9000.0);
+    }
+  };
+  const std::vector<std::size_t> sizes{1, 2, 3, 4, 15, 16, 17, 49, 50, 51, 52, 100, 101, 1000, 4999, 20000};
+  std::size_t bands_checked = 0;
+  for (const std::size_t pixels : sizes) {
+    for (int kind = 0; kind < 5; ++kind) {
+      for (const std::int64_t channels : {std::int64_t{1}, std::int64_t{3}}) {
+        const auto c = static_cast<std::size_t>(channels);
+        std::vector<double> values(pixels * c);
+        for (double& v : values) {
+          v = value(kind);
+        }
+        // 16-bit, through to_bytes.
+        mic::image::Scene deep;
+        deep.width = static_cast<std::int64_t>(pixels);
+        deep.height = 1;
+        deep.channels = channels;
+        deep.type = mic::data::PixelType::uint16;
+        deep.pixels.resize(values.size() * sizeof(std::uint16_t));
+        // Floats, a tenth of them NaN, a level and a half apart so that
+        // ties and halves both occur.
+        mic::image::Scene real = deep;
+        real.type = mic::data::PixelType::float32;
+        real.pixels.resize(values.size() * sizeof(float));
+        std::vector<double> real_values(values.size());
+        for (std::size_t i = 0; i < values.size(); ++i) {
+          const auto stored = static_cast<std::uint16_t>(values[i]);
+          std::memcpy(deep.pixels.data() + i * sizeof stored, &stored, sizeof stored);
+          const float number = rng.uniform() < 0.1 ? std::numeric_limits<float>::quiet_NaN()
+                                                   : static_cast<float>(values[i] * 1.5 - 300.0);
+          std::memcpy(real.pixels.data() + i * sizeof number, &number, sizeof number);
+          real_values[i] = number;
+        }
+        const cascade::Bytes deep_bytes = cascade::to_bytes(deep);
+        const cascade::Bytes real_bytes = cascade::to_bytes(real);
+        for (std::size_t b = 0; b < c; ++b) {
+          std::vector<double> band(pixels);
+          std::vector<double> real_band(pixels);
+          std::vector<std::uint8_t> got(pixels);
+          std::vector<std::uint8_t> real_got(pixels);
+          for (std::size_t i = 0; i < pixels; ++i) {
+            band[i] = values[i * c + b];
+            real_band[i] = real_values[i * c + b];
+            got[i] = deep_bytes.values[i * c + b];
+            real_got[i] = real_bytes.values[i * c + b];
+          }
+          const std::string name =
+              std::format("stretch of {} values, spread {}, band {} of {}", pixels, kind, b, c);
+          expect(got == plain(band), name + ": 16-bit, from the counts");
+          expect(real_got == plain(real_band), name + ": float with NaN, by selection");
+          std::vector<std::uint8_t> direct(pixels);
+          cascade::stretch_band(band, direct);
+          expect(direct == plain(band), name + ": stretch_band");
+          ++bands_checked;
+        }
+      }
+    }
+  }
+  expect(bands_checked == sizes.size() * 5 * 4, "stretch shortcuts: every band checked");
 }
 
 void check_splits(const Json& cases, const Json& invalid) {
@@ -739,6 +847,7 @@ int main(int argc, char** argv) {
     }
     check_refusals(fixtures, cases.at("refusals"));
     check_stretch(fixtures, h5, cases.at("stretch"));
+    check_stretch_shortcuts();
     check_splits(cases.at("splits"), cases.at("invalid_splits"));
     check_radius(cases.at("radius"));
     check_chips(h5, cases.at("chips"));
