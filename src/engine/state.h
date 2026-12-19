@@ -35,4 +35,23 @@ bool inference_channels_last(const torch::Device& device);
 // std::runtime_error when CUDA is asked for and not there.
 torch::Device resolve_device(const std::string& name);
 
+// cuDNN's choice of algorithm (torch.backends.cudnn.benchmark), for the life
+// of the object when `on`. The first time a convolution meets a shape under
+// it, cuDNN times its algorithms and keeps the fastest for that shape;
+// without it cuDNN goes by rule of thumb. The timing takes seconds a shape
+// (1.7 s for ResNet-18's training step, 3.3 s for ResNet-50's, on an RTX
+// 4070) and saves at best 3 to 6 % of a step, so it pays only for a shape
+// met thousands of times: the full training batches of a long run. The
+// setting is the process's; nothing happens without CUDA.
+class CudnnAutotune {
+ public:
+  explicit CudnnAutotune(bool on);
+  ~CudnnAutotune();
+  CudnnAutotune(const CudnnAutotune&) = delete;
+  CudnnAutotune& operator=(const CudnnAutotune&) = delete;
+
+ private:
+  bool on_;
+};
+
 }  // namespace mic::engine

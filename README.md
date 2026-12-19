@@ -424,6 +424,14 @@ weights, while the backbone is frozen, with augmentations, and through a
 classifier re-training. On CUDA cuDNN's kernels are not deterministic and two
 runs of the same command already differ in the last digits.
 
+On CUDA a run that has made 2000 steps on full batches lets cuDNN time its
+algorithms for that batch and keep the fastest (PyTorch's
+`cudnn.benchmark`). The timing takes 2 to 3 seconds, once; what it saves
+depends on the network and the input - a 120-epoch ResNet-18 run on 256
+images of 64 pixels a batch took 97 s with it from the first step against
+101 s without, one on images of 96 pixels the same either way - so a short
+run is left alone. `mic bench` has it on throughout.
+
 **Config files.** A JSON object whose keys are the option names, written with
 dashes or underscores; keys that start with `_` are comments, `"h5"` is the
 dataset. The command line wins over the file. A `config.json` written by

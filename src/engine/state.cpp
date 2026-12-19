@@ -158,4 +158,16 @@ torch::Device resolve_device(const std::string& name) {
   return torch::Device(torch::kCPU);
 }
 
+CudnnAutotune::CudnnAutotune(bool on) : on_(on) {
+  if (on_) {
+    at::globalContext().setBenchmarkCuDNN(true);
+  }
+}
+
+CudnnAutotune::~CudnnAutotune() {
+  if (on_) {
+    at::globalContext().setBenchmarkCuDNN(false);
+  }
+}
+
 }  // namespace mic::engine

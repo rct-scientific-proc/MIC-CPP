@@ -1984,7 +1984,22 @@ int main(int argc, char** argv) {
       }
     }
     if (trainer) {
+      // cuDNN's autotuning is on inside its guard and nowhere else: a trainer
+      // switches it on for its full batches alone, and leaves it off.
+      const auto tuning = [] { return at::globalContext().benchmarkCuDNN(); };
+      expect(!tuning(), "cuDNN's autotuning is off to begin with");
+      {
+        const engine::CudnnAutotune on(true);
+        expect(tuning(), "cuDNN's autotuning is on inside its guard");
+        {
+          const engine::CudnnAutotune not_asked(false);
+          expect(tuning(), "a guard that is not asked changes nothing");
+        }
+        expect(tuning(), "a guard that was not asked leaves it as it was");
+      }
+      expect(!tuning(), "cuDNN's autotuning is off again after its guard");
       run_trainer(fixtures);
+      expect(!tuning(), "a trainer leaves cuDNN's autotuning off");
     }
   } catch (const std::exception& error) {
     std::cerr << "mic_engine_test: " << error.what() << '\n';

@@ -34,6 +34,13 @@ constexpr std::size_t kTrainSyncEvery = 32;
 constexpr std::size_t kPredictSyncEvery = 64;
 
 constexpr const char* kOptimizerPrefix = "optimizer.";
+// Full-batch training steps before cuDNN's autotuning is switched on for them
+// (engine/state.h). What it saves depends on the network and the batch: 0.8
+// ms a step for ResNet-18 on 256 images of 64 pixels, nothing that can be
+// measured on images of 96. The seconds it costs come back only in a
+// long run, and a run that has made this many steps is likely to be one.
+constexpr std::size_t kAutotuneAfter = 2000;
+
 constexpr const char* kScalerScale = "scaler.scale";
 constexpr const char* kScalerTracker = "scaler.growth_tracker";
 
@@ -77,6 +84,7 @@ struct Trainer::Impl {
   std::vector<std::string> parameter_names;  // in the optimizer's order
   std::unique_ptr<Optimizer> optimizer;
   std::optional<GradScaler> scaler;
+  std::size_t full_steps = 0;  // training steps on a full batch, for cuDNN's autotuning
   std::optional<FocalLoss> loss;
   std::optional<Preprocessor> train_preprocess;
   std::optional<Preprocessor> eval_preprocess;
@@ -478,6 +486,11 @@ TrainPass Trainer::train_epoch(std::span<const std::int64_t> rows,
     }
     const torch::Tensor target = targets.narrow(0, static_cast<std::int64_t>(batch.first), count);
 
+    // Through the step: the full batch is the one shape a run meets often
+    // enough for cuDNN's timing of its algorithms to pay.
+    const bool full_batch = batch.count == s.options.batch_size;
+    const CudnnAutotune autotune(s.cuda && full_batch && s.full_steps >= kAutotuneAfter);
+    s.full_steps += full_batch ? 1 : 0;
     s.optimizer->zero_grad();
     torch::Tensor logits;
     {

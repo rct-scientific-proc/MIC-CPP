@@ -3,6 +3,7 @@
 #include "engine/amp.h"
 #include "engine/optim.h"
 #include "engine/resnet.h"
+#include "engine/state.h"
 
 #include <torch/torch.h>
 
@@ -69,6 +70,7 @@ BenchResult run_bench(const BenchOptions& o, std::ostream& log) {
         "CUDA was requested but LibTorch reports no usable CUDA device (run `mic info`)");
   }
   const torch::Device device(cuda ? torch::kCUDA : torch::kCPU);
+  const CudnnAutotune autotune(cuda);  // as a training run's full batches have it
   const bool amp = o.amp && cuda;
   const bool learnable = o.task == "prototypes";
   const auto sync = [cuda] {
