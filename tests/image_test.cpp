@@ -3,12 +3,12 @@
 //
 //   mic_image_test <fixtures>
 //
-// The directory is the one cpp/tests/make_model_fixtures.py wrote: scenes/
-// holds files written by Pillow and scene_cases.h5 the pixels expected from
-// each. TIFFs in the forms Pillow does not write (tiles, separate planes,
-// many bands, deep integers, floats) are written here with libtiff and read
-// back. Files this test writes go into <fixtures>/image_test_scratch,
-// removed at the end.
+// The directory is the one mic_make_fixtures wrote (group "images",
+// tests/kit/scene_files.cpp): scenes/ holds a file in each form a scene comes
+// in - PNG, JPEG, BMP and TIFF - and scene_cases.h5 the pixels expected from
+// each. More TIFF forms (tiles, separate planes, many bands, deep integers,
+// floats) are written here with libtiff and read back. Files this test
+// writes go into <fixtures>/image_test_scratch, removed at the end.
 #include "h5/h5.h"
 #include "image/image.h"
 #include "util/path.h"
@@ -96,7 +96,7 @@ bool well_formed(const image::Scene& scene) {
          scene.pixels.size() == scene.format().bytes_per_image();
 }
 
-// ---- files written by Pillow ------------------------------------------------------
+// ---- the scene files of the fixtures ------------------------------------------------
 
 struct Stored {
   std::vector<double> values;
@@ -115,13 +115,10 @@ Stored read_stored(hid_t group, const std::string& name) {
   return stored;
 }
 
-// A scene against an (H, W, C) array of the fixtures.
-//
-// as_fed: the array is what the Python loader feeds a three-channel network,
-// which differs from mic's scene in form and not in content - one band is
-// written out three times, and 16-bit values are already divided by 65535
-// (mic's engine does both on the device).
-void compare(const image::Scene& scene, const Stored& want, double tolerance, bool as_fed,
+// A scene against an (H, W, C) array of the fixtures: the same size, band
+// count and type, and no value further than `tolerance` from the one
+// expected.
+void compare(const image::Scene& scene, const Stored& want, double tolerance,
              const std::string& what) {
   if (!well_formed(scene) || want.shape.size() != 3) {
     expect(false, what + ": malformed scene or fixture");
@@ -133,39 +130,29 @@ void compare(const image::Scene& scene, const Stored& want, double tolerance, bo
   expect(scene.height == height && scene.width == width,
          std::format("{}: {}x{}, expected {}x{}", what, scene.width, scene.height, width,
                      height));
-  const bool repeated = as_fed && scene.channels == 1 && channels == 3;
-  expect(scene.channels == channels || repeated,
+  expect(scene.channels == channels,
          std::format("{}: {} channels, expected {}", what, scene.channels, channels));
   const std::string type(mic::data::pixel_type_name(scene.type));
-  const bool scaled = as_fed && scene.type == PixelType::uint16 && want.dtype == "float32";
-  expect(type == want.dtype || scaled,
-         std::format("{}: values are {}, expected {}", what, type, want.dtype));
-  if (scene.height != height || scene.width != width ||
-      !(scene.channels == channels || repeated) || !(type == want.dtype || scaled)) {
+  expect(type == want.dtype, std::format("{}: values are {}, expected {}", what, type, want.dtype));
+  if (scene.height != height || scene.width != width || scene.channels != channels ||
+      type != want.dtype) {
     return;
   }
 
-  const auto pixels = static_cast<std::size_t>(height * width);
-  const auto bands = static_cast<std::size_t>(channels);
+  const std::size_t count = want.values.size();
   double worst = 0.0;
   std::size_t wrong = 0;
-  for (std::size_t pixel = 0; pixel < pixels; ++pixel) {
-    for (std::size_t band = 0; band < bands; ++band) {
-      double got = value_at(scene, repeated ? pixel : pixel * bands + band);
-      if (scaled) {
-        got = static_cast<double>(static_cast<float>(got) / 65535.0F);
-      }
-      const double difference = std::abs(got - want.values[pixel * bands + band]);
-      worst = std::max(worst, difference);
-      wrong += difference > tolerance + (scaled ? 1e-7 : 0.0) ? 1U : 0U;
-    }
+  for (std::size_t i = 0; i < count; ++i) {
+    const double difference = std::abs(value_at(scene, i) - want.values[i]);
+    worst = std::max(worst, difference);
+    wrong += difference > tolerance ? 1U : 0U;
   }
   expect(wrong == 0, std::format("{}: {} of {} values differ by more than {} (largest "
                                  "difference {})",
-                                 what, wrong, pixels * bands, tolerance, worst));
+                                 what, wrong, count, tolerance, worst));
 }
 
-void check_pillow_files(const fs::path& fixtures) {
+void check_scene_files(const fs::path& fixtures) {
   const h5::File file = h5::open_file(to_utf8(fixtures / "scene_cases.h5"));
   const std::vector<std::string> cases = h5::link_names(file.get());
   expect(cases.size() >= 30, std::format("scene_cases.h5 holds {} cases", cases.size()));
@@ -174,17 +161,15 @@ void check_pillow_files(const fs::path& fixtures) {
     const std::string relative = *h5::read_string_attribute(group.get(), "file");
     const auto tolerance =
         static_cast<double>(*h5::read_integer_attribute(group.get(), "tolerance"));
-    const auto gray_tolerance =
-        static_cast<double>(*h5::read_integer_attribute(group.get(), "gray_tolerance"));
     const std::string path = to_utf8(fixtures / relative);
     try {
       const image::Scene scene = image::read(path);
-      compare(scene, read_stored(group.get(), "native"), tolerance, false,
-              relative + " as read");
+      compare(scene, read_stored(group.get(), "native"), tolerance, relative + " as read");
+      // Luma is a weighted mean, so it keeps the tolerance of the colours.
       compare(image::for_model(scene, 3, false, path), read_stored(group.get(), "model"),
-              tolerance, true, relative + " for a 3-channel model");
+              tolerance, relative + " for a 3-channel model");
       compare(image::for_model(scene, 3, true, path), read_stored(group.get(), "model_gray"),
-              gray_tolerance, true, relative + " with --grayscale");
+              tolerance, relative + " with --grayscale");
     } catch (const std::exception& error) {
       expect(false, std::format("{}: {}", relative, error.what()));
     }
@@ -729,7 +714,8 @@ void check_for_model() {
   expect(fitted.channels == 1 && values_of<std::uint8_t>(fitted) == U8({1, 2, 3}),
          "--grayscale leaves one band alone");
 
-  // --grayscale: ITU-R 601 luma, rounded as Pillow rounds it
+  // --grayscale: ITU-R 601 luma in 16-bit fixed point (weights 19595, 38470 and
+  // 7471 over 65536), rounded
   const image::Scene colours = make_scene<std::uint8_t>(
       5, 1, 3, PixelType::uint8,
       {255, 255, 255, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0});
@@ -796,7 +782,7 @@ int main(int argc, char** argv) {
     fs::remove_all(scratch, ignored);
     fs::create_directories(scratch);
 
-    check_pillow_files(fixtures);
+    check_scene_files(fixtures);
     check_written_tiffs(scratch);
     check_names(fixtures, scratch);
     check_for_model();
