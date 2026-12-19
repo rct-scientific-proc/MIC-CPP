@@ -5,6 +5,7 @@
 #include "kit/image_files.h"
 #include "kit/model_data.h"
 #include "kit/net_file.h"
+#include "kit/oracle_resize.h"
 #include "kit/snippets.h"
 
 #include <torch/csrc/jit/serialization/pickle.h>
@@ -32,42 +33,53 @@ namespace {
 
 // ---- the model input, as engine/preprocess.h describes it ---------------------------
 //   uint8 / 255, uint16 / 65535, float16 and float32 as they are; one channel
-//   repeated to three; ImageNet's mean and deviation taken off when asked.
-// The cases here need no resize: their checkpoints hold self-tests of rows
-// at the stored size.
+//   repeated to three; resized to the model's input size (PyTorch's bilinear
+//   resize with antialiasing: oracle_resize.h) unless the size already
+//   matches; ImageNet's mean and deviation taken off when asked.
 constexpr std::array<double, 3> kImagenetMean = {0.485, 0.456, 0.406};
 constexpr std::array<double, 3> kImagenetStd = {0.229, 0.224, 0.225};
 
 std::int64_t model_channels(std::int64_t stored) { return stored == 1 ? 3 : stored; }
 
-// (C, H, W) values of one row, appended to `out`, each rounded to float32 -
-// the self-test stores float32, and the network must see what is stored.
+// (C, out_height, out_width) values of one row, appended to `out`, each
+// rounded to float32 - the self-test stores float32, and the network must see
+// what is stored. Worked out in double precision.
 void append_model_input(const Snippets& s, std::size_t row, bool imagenet_norm,
+                        std::int64_t out_height, std::int64_t out_width,
                         std::vector<double>& out) {
   const auto height = static_cast<std::int64_t>(s.images.shape[1]);
   const auto width = static_cast<std::int64_t>(s.images.shape[2]);
   const auto stored = static_cast<std::int64_t>(s.images.shape[3]);
+  const std::int64_t channels = model_channels(stored);
   const double scale = s.images.dtype == "uint8"    ? 255.0
                        : s.images.dtype == "uint16" ? 65535.0
                                                     : 1.0;
   const std::size_t first = row * static_cast<std::size_t>(height * width * stored);
-  for (std::int64_t c = 0; c < model_channels(stored); ++c) {
-    for (std::int64_t y = 0; y < height; ++y) {
-      for (std::int64_t x = 0; x < width; ++x) {
+  std::vector<double> pixels;  // (height, width, channels)
+  for (std::int64_t y = 0; y < height; ++y) {
+    for (std::int64_t x = 0; x < width; ++x) {
+      for (std::int64_t c = 0; c < channels; ++c) {
         const std::int64_t band = stored == 1 ? 0 : c;
-        double value =
-            element_value(s.images, first + static_cast<std::size_t>((y * width + x) * stored + band)) /
-            scale;
-        if (imagenet_norm) {
-          const auto k = static_cast<std::size_t>(c);
-          value = (value - kImagenetMean[k]) / kImagenetStd[k];
-        }
-        out.push_back(static_cast<double>(static_cast<float>(value)));
+        pixels.push_back(element_value(s.images, first + static_cast<std::size_t>(
+                                                             (y * width + x) * stored + band)) /
+                         scale);
       }
     }
   }
+  if (out_height != height || out_width != width) {
+    pixels = resize_images(pixels, 1, height, width, channels, out_height, out_width);
+  }
+  for (std::int64_t c = 0; c < channels; ++c) {
+    for (std::int64_t p = 0; p < out_height * out_width; ++p) {
+      double value = pixels[static_cast<std::size_t>(p * channels + c)];
+      if (imagenet_norm) {
+        const auto k = static_cast<std::size_t>(c);
+        value = (value - kImagenetMean[k]) / kImagenetStd[k];
+      }
+      out.push_back(static_cast<double>(static_cast<float>(value)));
+    }
+  }
 }
-
 // Each row of (N, K) logits as probabilities, in double precision.
 Json softmax_rows(const Tensor& logits) {
   const auto outputs = static_cast<std::size_t>(logits.shape[1]);
@@ -393,8 +405,6 @@ Json make_model_case(const fs::path& out, const ModelCase& c, std::uint64_t seed
   // The self-test: test rows as the network takes them, and the logits the
   // kit's own network gives for them.
   const std::vector<std::int64_t> input_size = meta.at("input_size").get<std::vector<std::int64_t>>();
-  const bool native = input_size[0] == static_cast<std::int64_t>(c.data.height) &&
-                      input_size[1] == static_cast<std::int64_t>(c.data.width);
   const std::int64_t in_channels = meta.at("in_channels").get<std::int64_t>();
   std::vector<std::size_t> probe;
   for (std::size_t row = 0; row < s.split.size() && probe.size() < 4; ++row) {
@@ -405,16 +415,8 @@ Json make_model_case(const fs::path& out, const ModelCase& c, std::uint64_t seed
   Tensor input{{static_cast<std::int64_t>(probe.size()), in_channels, input_size[0], input_size[1]},
                {},
                false};
-  if (native) {
-    for (const std::size_t row : probe) {
-      append_model_input(s, row, c.imagenet_norm, input.values);
-    }
-  } else {
-    probe.clear();  // a resized input: values of the right shape will do
-    input.values.resize(static_cast<std::size_t>(input.elements()));
-    for (double& v : input.values) {
-      v = static_cast<double>(static_cast<float>(rng.normal()));
-    }
+  for (const std::size_t row : probe) {
+    append_model_input(s, row, c.imagenet_norm, input_size[0], input_size[1], input.values);
   }
   const Tensor logits = rounded_to_float(forward(net, input));
   write_selftest(best, input, logits);
