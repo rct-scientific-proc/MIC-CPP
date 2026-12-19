@@ -1107,7 +1107,7 @@ threads and an RTX 4070; a CUDA build adds 20 to 30 s for the same checks on
 the GPU. Writing the files is 40 s of that on Windows and 20 s on Linux,
 most of it training the ResNet-50 case, and a build whose files are already
 written skips it. The longest tests are `train` (40 s on Windows, 12 s on
-Linux), `engine` (15 s and 5 s) and `cascade_pipeline` (15 s on Windows).
+Linux), `engine` (15 s and 5 s) and `cascade_pipeline` (15 s and 4 s).
 `train`, `search` and `cascade_pipeline` run LibTorch on two threads, one and
 four: their networks are too small to share among more, and a larger pool
 spends its time handing work between threads.
