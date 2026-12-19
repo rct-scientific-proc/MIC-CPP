@@ -1,10 +1,11 @@
 // `mic train`, from its parts to whole runs.
 //
-//   mic_train_test DIR [SECTION]
+//   mic_train_test DIR [SECTION...]
 //
-// DIR holds the files of tests/make_fixtures.py and
-// tests/make_model_fixtures.py. With SECTION, only the sections whose name
-// contains it are run ("parts", "base run", "sgd", ...).
+// DIR holds the files mic_make_fixtures writes (tests/kit): the datasets a
+// network can learn, with what model_cases.json and train_cases.json say of
+// them, and the weights files. With SECTIONs, only the sections whose name
+// contains one of them are run ("parts", "base run", "sgd", ...).
 //
 //   parts   the random numbers, against values worked out from the published
 //           definitions of xoshiro256** and splitmix64 (so Windows and Linux
@@ -13,8 +14,12 @@
 //           draw; the learning-rate schedule, input sizes, class weights and
 //           the ranking of epochs; the option table, the config file and the
 //           checks on every option.
-//   runs    on the CPU, where a run repeats exactly. A run from random
-//           weights learns a small dataset and leaves the files it should. A
+//   runs    on the CPU, where a run repeats exactly, and of the tiny network
+//           (--arch tiny: ResNet-18's shape, an eighth as wide), which learns
+//           the small datasets in a few epochs of a fraction of a second; one
+//           short run of a ResNet-18 checks what belongs to that network. A
+//           run from random weights learns a small dataset - its validation
+//           scores rise well above chance - and leaves the files it should. A
 //           run cut in two and resumed gives the very numbers, mined list and
 //           weights of the run that was not cut - with AdamW, with SGD, with
 //           the miner choosing the draw. Planted look-alikes head the list of
@@ -37,11 +42,14 @@
 //           averaging, augmentations and re-training together.
 //
 // The runs' outputs go to DIR/train_out, a folder per section, which a
-// section that found nothing wrong removes again (a run leaves 180 MB).
+// section that found nothing wrong removes again (a run of the tiny network
+// leaves about a megabyte, the ResNet-18 run 180 MB).
 #include "cli_support.h"
 
 #include "ckpt/checkpoint.h"
 #include "data/snippet_file.h"
+#include "kit/kit.h"
+#include "kit/net_file.h"
 #include "train/controller.h"
 #include "train/options.h"
 #include "train/run.h"
@@ -54,6 +62,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -1220,7 +1229,8 @@ void check_options() {
   refused(R"({"epochs": 99999999999})", "'epochs' is out of range");
   refused(R"({"epochs": true})", "'epochs' needs a value");
   refused(R"({"amp": 1})", "'amp' must be true or false");
-  refused(R"({"arch": "vgg"})", "'arch' must be one of resnet18, resnet34, resnet50; got 'vgg'");
+  refused(R"({"arch": "vgg"})",
+          "'arch' must be one of resnet18, resnet34, resnet50, tiny; got 'vgg'");
   refused(R"({"class_alpha": "kite=2"})", "'class_alpha' must be a list of strings");
   refused(R"({"class_alpha": [1]})", "'class_alpha' must be a list of strings");
   refused(R"({"lr": [1]})", "'lr' must be a number");
@@ -1507,6 +1517,102 @@ struct Paths {
   }
 };
 
+// What the kit says of a dataset it wrote: model_cases.json's entry for the
+// case of that name, train_cases.json's for train_mined.h5.
+Json model_case(const Paths& paths, const std::string& name) {
+  const Json cases = Json::parse(read_text(paths.fixtures / "model_cases.json"));
+  for (const Json& entry : cases.at("cases")) {
+    if (entry.at("name") == name) {
+      return entry;
+    }
+  }
+  throw std::runtime_error("model_cases.json has no case " + name);
+}
+
+Json mined_case(const Paths& paths) {
+  return Json::parse(read_text(paths.fixtures / "train_cases.json")).at("mined");
+}
+
+// The training split's two sides as the kit counted them (rows not removed).
+struct TrainSplit {
+  std::int64_t genuine = 0;
+  std::int64_t negatives = 0;
+
+  explicit TrainSplit(const Json& facts)
+      : genuine(facts.at("train_genuine").get<std::int64_t>()),
+        negatives(facts.at("train_hard_negatives").get<std::int64_t>()) {}
+
+  // How a run announces them, and the hard negatives an epoch draws at an
+  // imbalance ratio (all of them without a cap).
+  [[nodiscard]] std::string line() const {
+    return std::format("  train: {} genuine, {} hard negatives\n", genuine, negatives);
+  }
+  [[nodiscard]] std::int64_t budget(double ratio) const {
+    if (std::isinf(ratio)) {
+      return negatives;
+    }
+    return std::min(negatives, std::llround(ratio * static_cast<double>(genuine)));
+  }
+  [[nodiscard]] std::string draw(double ratio) const {
+    return std::format("epoch draw: {} genuine + {} of {} hard negatives", genuine, budget(ratio),
+                       negatives);
+  }
+};
+
+// BatchNorm's running mean, variance and step count, which follow the data
+// rather than being trained.
+bool is_statistic(const std::string& name) {
+  return contains(name, "running_") || contains(name, "num_batches_tracked");
+}
+
+// A network as the kit describes it (torchvision's names, the kit's own
+// list of them): its tensors, how many an optimizer trains, how many
+// statistics, and the parameters before the final layer.
+struct Layout {
+  std::set<std::string> names;
+  std::size_t trained = 0;
+  std::size_t statistics = 0;
+  std::int64_t backbone_parameters = 0;
+  std::int64_t parameters = 0;
+};
+
+Layout layout_of(const std::string& arch, std::int64_t outputs, std::int64_t in_channels) {
+  mic::kit::Random rng(0);
+  Layout layout;
+  for (const auto& [name, tensor] :
+       mic::kit::initial_resnet(arch, outputs, in_channels, /*counters=*/true, rng)) {
+    layout.names.insert(name);
+    if (is_statistic(name)) {
+      ++layout.statistics;
+      continue;
+    }
+    ++layout.trained;
+    layout.parameters += tensor.elements();
+    layout.backbone_parameters += name.starts_with("fc.") ? 0 : tensor.elements();
+  }
+  return layout;
+}
+
+// The tiny network nearly every run trains, for three-channel images of four
+// classes (only the sizes of conv1 and fc change with those).
+const Layout& tiny_layout() {
+  static const Layout layout = layout_of("tiny", 4, 3);
+  return layout;
+}
+
+// "0.1 M parameters", as a run counts them.
+std::string millions(std::int64_t parameters) {
+  return std::format("{:.1f} M parameters", static_cast<double>(parameters) / 1e6);
+}
+
+std::set<std::string> names_of(const std::vector<ckpt::Array>& arrays) {
+  std::set<std::string> names;
+  for (const ckpt::Array& array : arrays) {
+    names.insert(array.name);
+  }
+  return names;
+}
+
 // A CSV file whose fields hold no line breaks.
 struct Table {
   std::vector<std::string> header;
@@ -1575,9 +1681,11 @@ const std::string kClassHeader =
     "epoch,class,threshold,recall,predicted_n,accepted_n,fallback,alpha,repeat";
 const std::string kMinedHeader = "rank,h5_row,train_index,difficulty,seen";
 
-// What every run in this file is given: no progress line, two reader threads.
+// What every run in this file is given: no progress line, two reader threads;
+// on the CPU, the tiny network (one run of a ResNet-18 replaces --arch).
 const std::vector<std::string> kQuiet{"--no-progress", "--threads", "2"};
-const std::vector<std::string> kCpu{"--no-progress", "--threads", "2", "--device", "cpu"};
+const std::vector<std::string> kCpu{"--no-progress", "--threads", "2", "--device", "cpu",
+                                    "--arch",        "tiny"};
 
 // The arguments with one option's value replaced, or the option added.
 std::vector<std::string> with_option(std::vector<std::string> arguments,
@@ -1820,14 +1928,27 @@ double number_after(const std::string& text, const std::string& pattern) {
   return std::stod(match[1].str());
 }
 
-bool cuda_available() {
+// What `mic info` says of the machine: whether CUDA is there, and how many
+// threads the network's arithmetic runs on.
+struct Machine {
+  bool cuda = false;
+  std::string threads;
+};
+
+Machine machine() {
   const Run info = run_cli({"info"});
   static const std::regex cuda_line(R"(CUDA\s+available)");
-  bool cuda = false;
+  static const std::regex threads_line(R"(CPU threads\s+(\d+))");
+  Machine found;
   for (const std::string& line : split_lines(info.out)) {
-    cuda = cuda || std::regex_search(line, cuda_line, std::regex_constants::match_continuous);
+    found.cuda = found.cuda || std::regex_search(line, cuda_line,
+                                                 std::regex_constants::match_continuous);
+    std::smatch match;
+    if (std::regex_search(line, match, threads_line)) {
+      found.threads = match[1].str();
+    }
   }
-  return cuda;
+  return found;
 }
 
 // Sets MIC_WEIGHTS_DIR for this process; an empty path takes it away.
@@ -1863,7 +1984,10 @@ class WorkingDirectory {
 
 void check_base_run(const Paths& paths) {
   const std::string label = "base run";
-  const std::string h5 = paths.file("model_rgb8_native.h5");
+  const Json facts = model_case(paths, "rgb8_native");
+  const std::string h5 = paths.file(facts.at("dataset").get<std::string>());
+  const TrainSplit split(facts);
+  const Layout& tiny = tiny_layout();
   const fs::path dir = paths.dir("base");
   const Run done = train_run(
       label, with({h5, "--out-dir", to_utf8(dir), "--no-pretrained", "--input-size", "native",
@@ -1871,13 +1995,14 @@ void check_base_run(const Paths& paths) {
                    "--recall-agg", "macro", "--seed", "1"},
                   kCpu));
   for (const std::string& part :
-       {std::string("dataset: ") + h5, std::string("  train: 152 genuine, 65 hard negatives\n"),
+       {std::string("dataset: ") + h5, split.line(),
         std::string("  images: 3-channel uint8 -> 3-channel model input\n"),
-        std::string("  input size: 40x36 native (no resize)\n"),
-        std::string("model: resnet18, 11.2 M parameters, on cpu\n"),
+        std::format("  input size: {}x{} native (no resize)\n", facts.at("height").get<int>(),
+                    facts.at("width").get<int>()),
+        "model: tiny, " + millions(tiny.parameters) + ", on cpu\n",
         std::string("  random initial weights (--no-pretrained)\n"),
         std::string("classifier bias initialised to the sampling prior: alpha "),
-        std::string("epoch draw: 152 genuine + 65 of 65 hard negatives\n"),
+        split.draw(std::numeric_limits<double>::infinity()) + "\n",
         std::string("mined hard negatives: the "),
         std::string("done. checkpoints and metrics.csv in ")}) {
     check(contains(done.out, part), std::format("{}: the output has '{}'", label, trimmed(part)));
@@ -1928,7 +2053,11 @@ void check_base_run(const Paths& paths) {
   check(constants, label + ": the columns that do not change");
   check(finite, label + ": losses and scores are finite");
 
-  // It learned.
+  // It learned: the first epoch scores about as chance would (one class
+  // found, no hard negative turned away), the best well above it. Over seeds
+  // 1 to 8 the loss ended at a fifth to a quarter of where it began, and the
+  // best epoch had a specificity of 0.83 to 0.98 at the target and a ROC
+  // area of 0.90 to 0.95, up from 0.32 to 0.68 after the first epoch.
   const int best_epoch = best_epoch_by_log(metrics);
   const auto best_row = static_cast<std::size_t>(best_epoch);
   check(metrics.number(7, "train_loss") < 0.5 * metrics.number(0, "train_loss"),
@@ -1936,9 +2065,12 @@ void check_base_run(const Paths& paths) {
                     metrics.cell(7, "train_loss")));
   check(metrics.cell(best_row, "target_met") == "1" && metrics.number(best_row, "recall") >= 0.8,
         label + ": the best epoch meets the recall target");
-  check(metrics.number(best_row, "specificity") >= 0.6 && metrics.number(best_row, "auroc") >= 0.9,
-        std::format("{}: the best epoch rejects hard negatives (specificity {}, AUROC {})", label,
-                    metrics.cell(best_row, "specificity"), metrics.cell(best_row, "auroc")));
+  check(metrics.number(best_row, "specificity") >= 0.6 &&
+            metrics.number(best_row, "auroc") >= 0.85 &&
+            metrics.number(best_row, "auroc") >= metrics.number(0, "auroc") + 0.15,
+        std::format("{}: the best epoch rejects hard negatives (specificity {}, AUROC {} against "
+                    "{} after the first epoch)", label, metrics.cell(best_row, "specificity"),
+                    metrics.cell(best_row, "auroc"), metrics.cell(0, "auroc")));
 
   // The best checkpoint is the epoch the log ranks first, and its line is
   // the last one marked.
@@ -1961,18 +2093,20 @@ void check_base_run(const Paths& paths) {
   const ckpt::Checkpoint best = ckpt::load(run.best_path(), true, true);
   const ckpt::Checkpoint last = ckpt::load(run.last_path(), true, true);
   const ckpt::Meta& meta = best.meta;
-  check(best.kind == ckpt::Kind::checkpoint && meta.arch == "resnet18" &&
-            meta.classes == (std::vector<std::string>{"alpha", "beta", "gamma", "hard_negative"}) &&
-            meta.outputs == 4 && meta.in_channels == 3 && meta.input_height == 40 &&
-            meta.input_width == 36 && !meta.imagenet_norm && meta.epoch == best_epoch &&
-            meta.threshold_mode == "global" && meta.recall_agg == "macro",
+  check(best.kind == ckpt::Kind::checkpoint && meta.arch == "tiny" &&
+            meta.classes == facts.at("classes").get<std::vector<std::string>>() &&
+            meta.outputs == 4 && meta.in_channels == 3 &&
+            meta.input_height == facts.at("height").get<std::int64_t>() &&
+            meta.input_width == facts.at("width").get<std::int64_t>() && !meta.imagenet_norm &&
+            meta.epoch == best_epoch && meta.threshold_mode == "global" &&
+            meta.recall_agg == "macro",
         label + ": the best checkpoint describes the network and the epoch");
   check(about(meta.threshold, metrics.number(best_row, "threshold"), 1e-6),
         label + ": its threshold is the one the log has for that epoch");
   check(best.training.empty() && !best.has_training && best.selftest.has_value() &&
-            best.model.size() == 122,
+            names_of(best.model) == tiny.names,
         label + ": the best checkpoint has the weights and a self-test, no training state");
-  check(last.has_training && last.meta.epoch == 7 && last.model.size() == 122,
+  check(last.has_training && last.meta.epoch == 7 && names_of(last.model) == tiny.names,
         label + ": the last checkpoint has training state");
   {
     std::size_t optimizer_arrays = 0;
@@ -1983,14 +2117,15 @@ void check_base_run(const Paths& paths) {
         all_float = all_float && array.type == ckpt::ElementType::float32;
       }
     }
-    // 62 trainable tensors, three AdamW tensors each.
-    check(optimizer_arrays == 186 && all_float,
-          std::format("{}: the training state has AdamW's tensors ({})", label, optimizer_arrays));
+    // Three AdamW tensors for each trained one.
+    check(optimizer_arrays == 3 * tiny.trained && all_float,
+          std::format("{}: the training state has AdamW's tensors ({} for {} trained ones)", label,
+                      optimizer_arrays, tiny.trained));
     const ckpt::Array* const scores = array_named(last.training, "miner.scores");
     const ckpt::Array* const seen = array_named(last.training, "miner.seen");
-    check(scores != nullptr && seen != nullptr && scores->shape == std::vector<std::int64_t>{217} &&
-              seen->shape == std::vector<std::int64_t>{217} &&
-              seen->type == ckpt::ElementType::int64,
+    const std::vector<std::int64_t> samples{split.genuine + split.negatives};
+    check(scores != nullptr && seen != nullptr && scores->shape == samples &&
+              seen->shape == samples && seen->type == ckpt::ElementType::int64,
           label + ": and the miner's record, one entry per training sample");
     check(array_named(last.training, "scaler.scale") == nullptr,
           label + ": no gradient scaler on the CPU");
@@ -2033,9 +2168,9 @@ void check_base_run(const Paths& paths) {
     const std::vector<std::int64_t> train_rows = file.split_rows(data::Split::train);
     const Table mined = read_csv(dir / "mined_hard_negatives.csv");
     check(join(mined.header, ",") == kMinedHeader, label + ": the columns of the mined list");
-    check(!mined.rows.empty() && mined.rows.size() <= 65,
-          std::format("{}: the mined list has at most the 65 hard negatives ({})", label,
-                      mined.rows.size()));
+    check(!mined.rows.empty() && std::cmp_less_equal(mined.rows.size(), split.negatives),
+          std::format("{}: the mined list has at most the {} hard negatives ({})", label,
+                      split.negatives, mined.rows.size()));
     bool valid = true;
     double previous = 1.0;
     std::set<std::int64_t> listed;
@@ -2064,25 +2199,40 @@ void check_base_run(const Paths& paths) {
         label + ": and on the last one, which it says can be resumed");
   const Run scored = run_cli({"evaluate", to_utf8(dir), h5, "--device", "cpu", "--out-dir",
                               to_utf8(paths.dir("base_eval"))});
+  // (0.86 to 0.94 over the eight seeds.)
   const double auroc = number_after(scored.out, R"(genuine-vs-HN AUROC\s*:\s*([0-9.]+))");
-  check(scored.code == 0 && contains(scored.out, "split=test") && auroc >= 0.85,
-        std::format("{}: mic evaluate scores the test split (exit {}, AUROC {})", label,
-                    scored.code, auroc));
+  check(scored.code == 0 && contains(scored.out, "split=test") && auroc >= 0.8,
+        std::format("{}: mic evaluate scores the test split, well above chance (exit {}, AUROC "
+                    "{})", label, scored.code, auroc));
 }
 
 // ---- mining under a cap; a run cut in two ----------------------------------------------
 
+// How many of the planted look-alikes are among the first `top` of a run's
+// mined list.
+std::size_t planted_in_top(const fs::path& dir, const std::set<std::int64_t>& planted,
+                           std::size_t top) {
+  const Table mined = read_csv(dir / "mined_hard_negatives.csv");
+  std::size_t found = 0;
+  for (std::size_t r = 0; r < std::min(top, mined.rows.size()); ++r) {
+    found += planted.contains(static_cast<std::int64_t>(mined.number(r, "h5_row"))) ? 1 : 0;
+  }
+  return found;
+}
+
 void check_mined_and_resumed(const Paths& paths) {
   const std::string label = "mined run";
-  const Json cases = Json::parse(read_text(paths.fixtures / "train_cases.json"));
-  const Json& facts = cases.at("mined");
+  const Json facts = mined_case(paths);
   const std::string h5 = paths.file(facts.at("file").get<std::string>());
   const auto planted = facts.at("planted_rows").get<std::set<std::int64_t>>();
+  const auto classes = facts.at("classes").get<std::vector<std::string>>();
+  const TrainSplit split(facts);
 
+  // A rate the tiny network learns this dataset at in a few epochs.
   const std::vector<std::string> common =
       with({"--no-pretrained", "--input-size", "native", "--batch-size", "32", "--target-recall",
-            "0.8", "--recall-agg", "macro", "--imbalance-ratio", "1", "--lr-schedule", "constant",
-            "--warmup-epochs", "0", "--patience", "0"},
+            "0.8", "--recall-agg", "macro", "--imbalance-ratio", "1", "--lr", "3e-3",
+            "--lr-schedule", "constant", "--warmup-epochs", "0", "--patience", "0"},
            kCpu);
   const auto arguments = [&](const fs::path& dir, int epochs) {
     return with({h5, "--out-dir", to_utf8(dir), "--epochs", std::to_string(epochs)}, common);
@@ -2091,12 +2241,24 @@ void check_mined_and_resumed(const Paths& paths) {
   // One run of six epochs.
   const fs::path straight_dir = paths.dir("mined_straight");
   const Run straight_done = train_run(label, arguments(straight_dir, 6));
-  check(contains(straight_done.out,
-                 "epoch draw: 150 genuine + 150 of 600 hard negatives: the hardest first, 20% at "
-                 "random\n"),
+  check(contains(straight_done.out, split.draw(1.0) + ": the hardest first, 20% at random\n"),
         label + ": the draw is capped at one hard negative per genuine sample");
-  check(contains(straight_done.out, "kite 0.167, loop 0.167, mast 0.167, hard_negative 0.500"),
-        label + ": the classifier starts at the mix of the capped draw");
+  {
+    // Every genuine sample of the training split and as many hard negatives.
+    const data::SnippetFile file = data::SnippetFile::open(h5);
+    std::vector<double> counts(classes.size(), 0.0);
+    for (const std::int64_t row : file.split_rows(data::Split::train)) {
+      counts[static_cast<std::size_t>(file.labels()[static_cast<std::size_t>(row)])] += 1.0;
+    }
+    counts.back() = static_cast<double>(split.budget(1.0));
+    const double total = std::accumulate(counts.begin(), counts.end(), 0.0);
+    std::string mix;
+    for (std::size_t c = 0; c < classes.size(); ++c) {
+      mix += std::format("{}{} {:.3f}", c == 0 ? "" : ", ", classes[c], counts[c] / total);
+    }
+    check(contains(straight_done.out, "classifier bias initialised to the sampling prior: " + mix),
+          std::format("{}: the classifier starts at the mix of the capped draw ({})", label, mix));
+  }
   const RunDir straight = read_run(label, straight_dir, 6, 3);
   if (!straight.complete) {
     return;
@@ -2104,28 +2266,28 @@ void check_mined_and_resumed(const Paths& paths) {
   bool columns = true;
   for (std::size_t r = 0; r < 6; ++r) {
     columns = columns && straight.metrics.cell(r, "imbalance_ratio") == "1" &&
-              straight.metrics.cell(r, "lr") == "3.000e-04";
+              straight.metrics.cell(r, "lr") == "3.000e-03";
   }
   check(columns, label + ": the log has the ratio and the constant rate");
-  check(straight.metrics.number(5, "auroc") >= 0.95,
+  // The easy hard negatives - faint traces of a pattern - are told apart
+  // within an epoch or two: for every seed tried (0 to 11) the target was met
+  // from the third epoch on and the ROC area was 1.000 at the last.
+  check(straight.metrics.number(5, "auroc") >= 0.95 &&
+            straight.metrics.cell(5, "target_met") == "1",
         std::format("{}: the easy hard negatives are told apart (AUROC {})", label,
                     straight.metrics.cell(5, "auroc")));
 
-  // The planted look-alikes head the list.
-  const auto planted_in_top = [&](const fs::path& dir, std::size_t top) {
-    const Table mined = read_csv(dir / "mined_hard_negatives.csv");
-    int found = 0;
-    for (std::size_t r = 0; r < std::min(top, mined.rows.size()); ++r) {
-      found += planted.contains(static_cast<std::int64_t>(mined.number(r, "h5_row"))) ? 1 : 0;
-    }
-    return found;
-  };
+  // The planted look-alikes - hard negatives drawn exactly as genuine samples
+  // are - head the list: by chance a dozen of 600 would put none in the first
+  // dozen and one in the first 40. Over seeds 0 to 11, 11 or 12 were in the
+  // first 12 and 11 or 12 in the first 40 (at a rate of 1e-3: 9 to 12, 10 to
+  // 12).
   {
-    const int top12 = planted_in_top(straight_dir, 12);
-    const int top40 = planted_in_top(straight_dir, 40);
-    check(top12 >= 9 && top40 == 12,
-          std::format("{}: the 12 planted look-alikes head the mined list ({} in the first 12, "
-                      "{} in the first 40)", label, top12, top40));
+    const std::size_t top12 = planted_in_top(straight_dir, planted, 12);
+    const std::size_t top40 = planted_in_top(straight_dir, planted, 40);
+    check(top12 + 3 >= planted.size() && top40 + 2 >= planted.size(),
+          std::format("{}: the {} planted look-alikes head the mined list ({} in the first 12, "
+                      "{} in the first 40)", label, planted.size(), top12, top40));
     check(read_csv(straight_dir / "mined_hard_negatives.csv").rows.size() == 500,
           label + ": the list stops at --mined-export");
   }
@@ -2207,8 +2369,8 @@ void check_mined_and_resumed(const Paths& paths) {
   std::vector<std::string> other_dataset = base;
   other_dataset[0] = paths.file("model_rgb8_native.h5");
   const std::vector<Refusal> refusals{
-      {"another network", with_option(base, "--arch", "resnet34"),
-       "--resume: the checkpoint is a resnet18, this run asks for --arch resnet34"},
+      {"another network", with_option(base, "--arch", "resnet18"),
+       "--resume: the checkpoint is a tiny, this run asks for --arch resnet18"},
       {"another optimizer", with_option(base, "--optimizer", "sgd"),
        "--resume: the checkpoint was trained with 'adamw' but --optimizer sgd was asked for"},
       {"another normalisation", with(base, {"--imagenet-norm"}),
@@ -2237,14 +2399,82 @@ void check_mined_and_resumed(const Paths& paths) {
 
 // ---- starting weights ------------------------------------------------------------------
 
+// Weights of the tiny network, which has no published ones, as the kit writes
+// them: torchvision's initialisation of it (1000 outputs, three bands) in a
+// weights file, with a self-test of the kit's own arithmetic - what a file
+// converted from PyTorch would be.
+void write_tiny_weights(const fs::path& path) {
+  mic::kit::Random rng(11);
+  const std::vector<std::pair<std::string, mic::kit::Tensor>> model =
+      mic::kit::initial_resnet("tiny", 1000, 3, /*counters=*/true, rng);
+  mic::kit::NetFile net;
+  net.meta = Json{{"arch", "tiny"}, {"outputs", 1000}, {"in_channels", 3}};
+  for (const auto& [name, tensor] : model) {
+    net.model[name] = tensor;
+  }
+  mic::kit::Tensor input{{2, 3, 32, 32}, {}, false};
+  input.values.resize(static_cast<std::size_t>(input.elements()));
+  for (double& value : input.values) {
+    value = static_cast<double>(static_cast<float>(rng.normal()));
+  }
+  mic::kit::Tensor logits = mic::kit::forward(net, input);
+  for (double& value : logits.values) {
+    value = static_cast<double>(static_cast<float>(value));
+  }
+  mic::kit::write_weights_file(path, net.meta, model, input, logits);
+}
+
+// The best checkpoint of the first model case of a network that takes
+// three-band images.
+std::string case_checkpoint(const Paths& paths, const std::string& arch) {
+  const Json cases = Json::parse(read_text(paths.fixtures / "model_cases.json"));
+  for (const Json& entry : cases.at("cases")) {
+    if (entry.at("arch") == arch && entry.at("channels") == 3) {
+      return paths.file(entry.at("checkpoint").get<std::string>());
+    }
+  }
+  throw std::runtime_error("model_cases.json has no three-band case of " + arch);
+}
+
+// Whether every kernel and BatchNorm scale before the final layer, but those
+// named in `except`, is the same in two lists of tensors - the arrays a run
+// at a rate of 1e-30 cannot move (a bias at zero would move to 1e-30).
+bool same_kernels(const ckpt::Checkpoint& a, const ckpt::Checkpoint& b,
+                  const std::set<std::string>& except = {}) {
+  std::size_t compared = 0;
+  for (const ckpt::Array& left : a.model) {
+    if (!left.name.ends_with(".weight") || left.name.starts_with("fc.") ||
+        except.contains(left.name)) {
+      continue;
+    }
+    const ckpt::Array* const right = array_named(b.model, left.name);
+    if (right == nullptr || right->shape != left.shape || right->data != left.data) {
+      return false;
+    }
+    ++compared;
+  }
+  return compared > 0;
+}
+
 void check_weights(const Paths& paths) {
-  const std::string weights_path = paths.file("random_resnet18.weights.h5");
-  const ckpt::Checkpoint weights = ckpt::load(weights_path);
-  const std::string tiny = paths.file("u8_no_test_split.h5");
-  // A checkpoint the Python trainer left (resnet18, four classes).
-  const std::string trained_checkpoint =
-      paths.file(Json::parse(read_text(paths.fixtures / "model_cases.json"))
-                     .at("cases").at(0).at("checkpoint").get<std::string>());
+  const std::string small = paths.file("u8_no_test_split.h5");
+  // The tiny network's weights as the kit writes them, a tiny checkpoint
+  // `mic train` left, and ResNet-18's weights twice: as PyTorch saves a
+  // state dict and as a weights file of the same tensors.
+  const fs::path tiny_weights_path = paths.dir("tiny.weights.h5");
+  write_tiny_weights(tiny_weights_path);
+  const std::string tiny_weights_file = to_utf8(tiny_weights_path);
+  const ckpt::Checkpoint tiny_weights = ckpt::load(tiny_weights_file);
+  const std::string trained_checkpoint = case_checkpoint(paths, "tiny");
+  const ckpt::Checkpoint trained = ckpt::load(trained_checkpoint);
+  const std::string resnet_pth = paths.file("random_resnet18.pth");
+  const std::string resnet_weights_file = paths.file("random_resnet18.weights.h5");
+  {
+    const Run info = run_cli({"ckptinfo", tiny_weights_file, "--verify"});
+    check(info.code == 0 && contains(info.out, " - passed"),
+          "the kit's weights of the tiny network: mic's network gives the logits of their "
+          "self-test");
+  }
   // A learning rate too small to move a float32: what is saved after one
   // epoch is what the run started with.
   const auto frozen = [&](const std::string& h5, const fs::path& dir, const std::string& size) {
@@ -2263,41 +2493,33 @@ void check_weights(const Paths& paths) {
     fs::remove_all(dir, error);
     return checkpoint;
   };
-  const std::vector<std::string> kernels{"conv1.weight", "layer2.0.downsample.0.weight",
-                                         "layer4.1.conv2.weight", "bn1.weight"};
-  const auto same_kernels = [&](const ckpt::Checkpoint& a, const ckpt::Checkpoint& b) {
-    for (const std::string& name : kernels) {
-      const ckpt::Array* const left = array_named(a.model, name);
-      const ckpt::Array* const right = array_named(b.model, name);
-      if (left == nullptr || right == nullptr || left->shape != right->shape ||
-          left->data != right->data) {
-        return false;
-      }
-    }
-    return true;
+  // The final layer's shape for this dataset's four classes.
+  const auto final_layer_for = [](const ckpt::Checkpoint& weights) {
+    const ckpt::Array* const fc = array_named(weights.model, "fc.weight");
+    return std::vector<std::int64_t>{4, fc == nullptr ? 0 : fc->shape.at(1)};
   };
 
   {  // --weights: the file's tensors, a final layer of this run's own.
     const fs::path dir = paths.dir("weights_given");
-    const Run done =
-        train_run("pretrained", with(frozen(tiny, dir, "32"), {"--weights", weights_path}));
-    check(contains(done.out, "  pretrained weights: " + weights_path + "\n") &&
+    const Run done = train_run("pretrained",
+                               with(frozen(small, dir, "32"), {"--weights", tiny_weights_file}));
+    check(contains(done.out, "  pretrained weights: " + tiny_weights_file + "\n") &&
               !contains(done.out, "first convolution fitted"),
           "pretrained: the output names the file");
-    const ckpt::Checkpoint trained = saved(dir);
-    check(same_kernels(trained, weights), "pretrained: the file's kernels are in the network");
-    const ckpt::Array* const fc = array_named(trained.model, "fc.weight");
-    check(fc != nullptr && fc->shape == (std::vector<std::int64_t>{4, 512}),
+    const ckpt::Checkpoint started = saved(dir);
+    check(same_kernels(started, tiny_weights), "pretrained: the file's kernels are in the network");
+    const ckpt::Array* const fc = array_named(started.model, "fc.weight");
+    check(fc != nullptr && fc->shape == final_layer_for(tiny_weights),
           "pretrained: the final layer is this dataset's, four classes wide");
 
     // Its bias is the logarithm of the class mix the run trains under.
-    const data::SnippetFile file = data::SnippetFile::open(tiny);
+    const data::SnippetFile file = data::SnippetFile::open(small);
     std::vector<double> counts(4, 0.0);
     for (const std::int64_t row : file.split_rows(data::Split::train)) {
       counts[static_cast<std::size_t>(file.labels()[static_cast<std::size_t>(row)])] += 1.0;
     }
     const double total = counts[0] + counts[1] + counts[2] + counts[3];
-    const ckpt::Array* const bias = array_named(trained.model, "fc.bias");
+    const ckpt::Array* const bias = array_named(started.model, "fc.bias");
     bool prior = bias != nullptr && bias->shape == std::vector<std::int64_t>{4};
     if (prior) {
       const std::vector<float> values = floats_of(*bias);
@@ -2313,7 +2535,7 @@ void check_weights(const Paths& paths) {
     const auto start_of = [&](const std::string& name, const std::vector<std::string>& more) {
       const fs::path dir = paths.dir(name);
       const Run done = train_run(
-          "random weights", with(with(frozen(tiny, dir, "32"), {"--no-pretrained"}), more));
+          "random weights", with(with(frozen(small, dir, "32"), {"--no-pretrained"}), more));
       check(contains(done.out, "classifier bias initialised") ==
                 (std::find(more.begin(), more.end(), "--no-prior-init") == more.end()),
             "random weights: the prior is put in the bias unless --no-prior-init is given");
@@ -2324,12 +2546,14 @@ void check_weights(const Paths& paths) {
     const ckpt::Checkpoint c = start_of("seed_4", {"--seed", "4", "--no-prior-init"});
     check(same_kernels(a, b), "random weights: the same seed starts from the same weights");
     check(!same_kernels(a, c), "random weights: another seed starts elsewhere");
-    check(!same_kernels(a, weights), "random weights: --no-pretrained does not load the file");
+    check(!same_kernels(a, tiny_weights), "random weights: --no-pretrained does not load a file");
     const std::vector<float> with_prior = floats_of(*array_named(a.model, "fc.bias"));
     const std::vector<float> without = floats_of(*array_named(c.model, "fc.bias"));
-    // Left alone, the bias is within 1 / sqrt(512) of zero.
+    // Left alone, the bias is within 1 / sqrt(fan in) of zero.
+    const auto fan_in = static_cast<double>(array_named(c.model, "fc.weight")->shape.at(1));
+    const auto bound = static_cast<float>(1.0 / std::sqrt(fan_in));
     check(std::all_of(without.begin(), without.end(),
-                      [](float v) { return std::abs(v) < 0.0442F; }) &&
+                      [&](float v) { return std::abs(v) < bound; }) &&
               std::any_of(with_prior.begin(), with_prior.end(),
                           [](float v) { return std::abs(v) > 0.5F; }),
           "random weights: --no-prior-init leaves the bias as it was drawn");
@@ -2340,36 +2564,37 @@ void check_weights(const Paths& paths) {
     const Run done = train_run(
         "pretrained, 4 bands",
         with(frozen(paths.file("model_bands4_f16_weighted.h5"), dir, "native"),
-             {"--weights", weights_path}));
+             {"--weights", tiny_weights_file}));
     check(contains(done.out, "first convolution fitted from 3 to 4 bands") &&
               contains(done.out, "4-channel model input (first convolution built for this band "
                                  "count)"),
           "pretrained, 4 bands: the output says the first convolution was fitted");
-    const ckpt::Checkpoint trained = saved(dir);
-    const ckpt::Array* const got = array_named(trained.model, "conv1.weight");
-    const ckpt::Array* const from = array_named(weights.model, "conv1.weight");
-    bool fitted = got != nullptr && from != nullptr &&
-                  got->shape == (std::vector<std::int64_t>{64, 4, 7, 7}) &&
-                  from->shape == (std::vector<std::int64_t>{64, 3, 7, 7});
+    const ckpt::Checkpoint started = saved(dir);
+    const ckpt::Array* const got = array_named(started.model, "conv1.weight");
+    const ckpt::Array* const from = array_named(tiny_weights.model, "conv1.weight");
+    bool fitted = got != nullptr && from != nullptr && from->shape.size() == 4 &&
+                  from->shape[1] == 3 &&
+                  got->shape == (std::vector<std::int64_t>{from->shape[0], 4, from->shape[2],
+                                                           from->shape[3]});
     if (fitted) {
       const std::vector<float> wide = floats_of(*got);
       const std::vector<float> narrow = floats_of(*from);
-      for (std::size_t filter = 0; filter < 64 && fitted; ++filter) {
+      const auto filters = static_cast<std::size_t>(from->shape[0]);
+      const auto taps = static_cast<std::size_t>(from->shape[2] * from->shape[3]);
+      for (std::size_t filter = 0; filter < filters && fitted; ++filter) {
         for (std::size_t band = 0; band < 4 && fitted; ++band) {
-          for (std::size_t k = 0; k < 49; ++k) {
+          for (std::size_t k = 0; k < taps; ++k) {
             const float expected = static_cast<float>(
-                static_cast<double>(narrow[(filter * 3 + band % 3) * 49 + k]) * 0.75);
-            fitted = fitted && wide[(filter * 4 + band) * 49 + k] == expected;
+                static_cast<double>(narrow[(filter * 3 + band % 3) * taps + k]) * 0.75);
+            fitted = fitted && wide[(filter * 4 + band) * taps + k] == expected;
           }
         }
       }
     }
     check(fitted, "pretrained, 4 bands: band b takes the kernel of band b mod 3, times 3/4");
-    const ckpt::Array* const deep = array_named(trained.model, "layer4.1.conv2.weight");
-    const ckpt::Array* const deep_from = array_named(weights.model, "layer4.1.conv2.weight");
-    check(deep != nullptr && deep_from != nullptr && deep->data == deep_from->data,
+    check(same_kernels(started, tiny_weights, {"conv1.weight"}),
           "pretrained, 4 bands: the other kernels are the file's");
-    check(trained.meta.in_channels == 4, "pretrained, 4 bands: the checkpoint says 4 channels");
+    check(started.meta.in_channels == 4, "pretrained, 4 bands: the checkpoint says 4 channels");
   }
 
   {  // A trained checkpoint is a starting point too.
@@ -2380,68 +2605,34 @@ void check_weights(const Paths& paths) {
              {"--weights", trained_checkpoint}));
     check(contains(done.out, "(a trained checkpoint: all but its final layer)"),
           "from a checkpoint: the output says what was taken");
-    check(same_kernels(saved(dir), ckpt::load(trained_checkpoint)),
-          "from a checkpoint: its kernels are in the network");
+    check(same_kernels(saved(dir), trained), "from a checkpoint: its kernels are in the network");
   }
 
-  {  // A state dict as PyTorch saves one - torchvision's files - is read as it is.
-    const fs::path dir = paths.dir("weights_torch");
-    const std::string pth = paths.file("random_resnet18.pth");
-    const Run done =
-        train_run("from a PyTorch file", with(frozen(tiny, dir, "32"), {"--weights", pth}));
-    check(contains(done.out, "  pretrained weights: " + pth + " (a PyTorch state dict)\n"),
-          "from a PyTorch file: the output names the file and what it is");
-    const ckpt::Checkpoint trained = saved(dir);
-    check(same_kernels(trained, weights),
-          "from a PyTorch file: the kernels the converted file holds are in the network");
-    const ckpt::Array* const fc = array_named(trained.model, "fc.weight");
-    check(fc != nullptr && fc->shape == (std::vector<std::int64_t>{4, 512}),
-          "from a PyTorch file: the final layer is this dataset's");
-
-    // Two epochs from the file and from what the converter made of it are
-    // the same run.
-    const auto trained_from = [&](const std::string& name, const std::string& source) {
-      const fs::path run_dir = paths.dir(name);
-      (void)train_run("from a PyTorch file, trained",
-                      with({tiny, "--out-dir", to_utf8(run_dir), "--input-size", "32", "--epochs",
-                            "2", "--batch-size", "16", "--weights", source},
-                           kCpu));
-      return read_run("from a PyTorch file, trained", run_dir, 2, 3);
-    };
-    const RunDir from_torch = trained_from("weights_torch_run", pth);
-    const RunDir from_h5 = trained_from("weights_h5_run", weights_path);
-    check(from_torch.complete && from_h5.complete &&
-              rows_without(from_torch.metrics, "epoch_time_s") ==
-                  rows_without(from_h5.metrics, "epoch_time_s") &&
-              from_torch.classes.rows == from_h5.classes.rows,
-          "from a PyTorch file: training from it and from its converted copy is the same run");
-  }
-
-  {  // The wrong network.
+  {  // The wrong network, and files that are no weights.
     const fs::path dir = paths.dir("weights_refused");
     ++checks;
     expect_refusal("weights for another network",
-                   run_cli(with({"train"}, with(frozen(tiny, dir, "32"),
-                                               {"--weights", weights_path, "--arch", "resnet34"}))),
-                   "the weights are for resnet18; this run trains resnet34");
+                   run_cli(with({"train"}, with(frozen(small, dir, "32"),
+                                               {"--weights", resnet_weights_file}))),
+                   "the weights are for resnet18; this run trains tiny");
     ++checks;
     expect_refusal("weights that are not there",
-                   run_cli(with({"train"}, with(frozen(tiny, dir, "32"),
+                   run_cli(with({"train"}, with(frozen(small, dir, "32"),
                                                {"--weights", paths.file("no_such.weights.h5")}))),
                    "no_such.weights.h5");
     ++checks;
     expect_refusal("a PyTorch file of the old kind",
-                   run_cli(with({"train"}, with(frozen(tiny, dir, "32"),
+                   run_cli(with({"train"}, with(frozen(small, dir, "32"),
                                                {"--weights", paths.file("torch_legacy.pth")}))),
                    "saved by a PyTorch older than 1.6");
     ++checks;
     expect_refusal("a PyTorch file without a ResNet in it",
-                   run_cli(with({"train"}, with(frozen(tiny, dir, "32"),
+                   run_cli(with({"train"}, with(frozen(small, dir, "32"),
                                                {"--weights", paths.file("torch_not_resnet.pth")}))),
                    "not the state dict of a ResNet");
     ++checks;
     expect_refusal("a PyTorch file whose tensors have other shapes",
-                   run_cli(with({"train"}, with(frozen(tiny, dir, "32"),
+                   run_cli(with({"train"}, with(frozen(small, dir, "32"),
                                                {"--weights", paths.file("torch_nested_p2.pth")}))),
                    "the weights do not fit the network");
     check(!fs::exists(dir), "weights refused: no directory is made");
@@ -2458,11 +2649,24 @@ void check_weights(const Paths& paths) {
     fs::create_directories(empty);
     const WorkingDirectory there(cwd);
     const auto lookup = [&](const std::string& name) {
-      return frozen(tiny, paths.dir(name), "32");
+      return frozen(small, paths.dir(name), "32");
+    };
+    const auto resnet = [&](const std::string& name) {
+      return with_option(lookup(name), "--arch", "resnet18");
     };
 
+    // The tiny network has no published weights to look for.
     set_weights_dir({});
-    Run done = run_cli(with({"train"}, lookup("lookup_none")));
+    Run done = run_cli(with({"train"}, lookup("lookup_tiny_none")));
+    ++checks;
+    expect_refusal("no weights for tiny", done, "no pretrained weights exist for tiny");
+    check(contains(done.err, "--no-pretrained") && contains(done.err, "--weights") &&
+              contains(done.err, "MIC_WEIGHTS_DIR") && contains(done.err, "tiny.weights.h5"),
+          "no weights for tiny: the message names --no-pretrained, --weights and "
+          "MIC_WEIGHTS_DIR");
+    check(!fs::exists(paths.dir("lookup_tiny_none")), "no weights for tiny: no directory is made");
+
+    done = run_cli(with({"train"}, resnet("lookup_none")));
     ++checks;
     expect_refusal("no weights anywhere", done, "no pretrained weights for resnet18");
     check(contains(done.err, "MIC_WEIGHTS_DIR") && contains(done.err, "--no-pretrained") &&
@@ -2471,50 +2675,73 @@ void check_weights(const Paths& paths) {
           "no weights anywhere: the message names every way out and where the file is");
     check(!fs::exists(paths.dir("lookup_none")), "no weights anywhere: no directory is made");
 
-    // In a folder, torchvision's own file name is found; <arch>.pth comes
-    // before it, and <arch>.weights.h5 before both. Which file was taken
-    // shows in the kernels: the middle one holds another network's.
+    // The one run of a ResNet-18: from torchvision's own file name in
+    // ./weights, as PyTorch saved it.
     fs::create_directories(cwd / "weights");
-    fs::copy_file(paths.fixtures / "random_resnet18.pth", cwd / "weights" / "resnet18-f37072fd.pth");
-    done = train_run("torchvision's file in ./weights", lookup("lookup_published"));
+    fs::copy_file(mic::util::to_path(resnet_pth), cwd / "weights" / "resnet18-f37072fd.pth");
+    done = train_run("torchvision's file in ./weights", resnet("lookup_published"));
+    check(contains(done.out, "model: resnet18, 11.2 M parameters, on cpu\n"),
+          "ResNet-18: the run names the network and its size");
     check(contains(done.out, "  pretrained weights: weights") &&
-              contains(done.out, "resnet18-f37072fd.pth (a PyTorch state dict)\n") &&
-              same_kernels(saved(paths.dir("lookup_published")), weights),
+              contains(done.out, "resnet18-f37072fd.pth (a PyTorch state dict)\n"),
           "torchvision's file in ./weights: found under the name it is downloaded as");
-    fs::copy_file(mic::util::to_path(trained_checkpoint), cwd / "weights" / "resnet18.pth");
-    done = train_run("<arch>.pth in ./weights", lookup("lookup_pth"));
-    check(contains(done.out, "resnet18.pth (a trained checkpoint: all but its final layer)\n") &&
-              same_kernels(saved(paths.dir("lookup_pth")), ckpt::load(trained_checkpoint)),
+    {
+      const ckpt::Checkpoint started = saved(paths.dir("lookup_published"));
+      const ckpt::Checkpoint resnet_weights = ckpt::load(resnet_weights_file);
+      check(started.meta.arch == "resnet18" &&
+                names_of(started.model) == names_of(resnet_weights.model),
+            "ResNet-18: the checkpoint holds the network's every tensor");
+      check(same_kernels(started, resnet_weights),
+            "ResNet-18: every kernel of the PyTorch file is in the network - those its weights "
+            "file holds");
+      const ckpt::Array* const fc = array_named(started.model, "fc.weight");
+      check(fc != nullptr && fc->shape == final_layer_for(resnet_weights),
+            "ResNet-18: the final layer is this dataset's");
+    }
+    // <arch>.pth comes before torchvision's name; a dry run says which file
+    // a run would start from.
+    fs::copy_file(mic::util::to_path(case_checkpoint(paths, "resnet18")),
+                  cwd / "weights" / "resnet18.pth");
+    done = run_cli(with({"train"}, with(resnet("lookup_pth"), {"--dry-run"})));
+    check(done.code == 0 && !fs::exists(paths.dir("lookup_pth")) &&
+              contains(done.out,
+                       "resnet18.pth (a trained checkpoint: all but its final layer)\n"),
           "<arch>.pth in ./weights: taken before torchvision's name, and read by what it holds");
     check(train::published_weights("resnet50") ==
                   (std::vector<std::string>{"resnet50-11ad3fa6.pth", "resnet50-0676ba61.pth"}) &&
               train::published_weights("resnet34") ==
                   (std::vector<std::string>{"resnet34-b627a593.pth"}) &&
-              train::published_weights("vgg16").empty(),
+              train::published_weights("tiny").empty() && train::published_weights("vgg16").empty(),
           "the file names each network's weights are published under");
 
-    fs::copy_file(paths.fixtures / "random_resnet18.weights.h5",
-                  cwd / "weights" / "resnet18.weights.h5");
+    // For the tiny network, <arch>.pth, and <arch>.weights.h5 before it.
+    // Which file was taken shows in the kernels.
+    fs::copy_file(mic::util::to_path(trained_checkpoint), cwd / "weights" / "tiny.pth");
+    done = train_run("<arch>.pth in ./weights", lookup("lookup_tiny_pth"));
+    check(contains(done.out, "  pretrained weights: weights") &&
+              contains(done.out, "tiny.pth (a trained checkpoint: all but its final layer)\n") &&
+              same_kernels(saved(paths.dir("lookup_tiny_pth")), trained),
+          "<arch>.pth in ./weights: found, and read by what it holds");
+    fs::copy_file(tiny_weights_path, cwd / "weights" / "tiny.weights.h5");
     done = train_run("weights in ./weights", lookup("lookup_local"));
     check(contains(done.out, "  pretrained weights: weights") &&
-              contains(done.out, "resnet18.weights.h5\n") &&
-              same_kernels(saved(paths.dir("lookup_local")), weights),
-          "weights in ./weights: found and loaded");
+              contains(done.out, "tiny.weights.h5\n") &&
+              same_kernels(saved(paths.dir("lookup_local")), tiny_weights),
+          "weights in ./weights: found and loaded, before <arch>.pth");
 
     // The named folder comes first.
-    fs::copy_file(mic::util::to_path(trained_checkpoint), named / "resnet18.weights.h5");
+    fs::copy_file(mic::util::to_path(trained_checkpoint), named / "tiny.weights.h5");
     set_weights_dir(named);
-    done = train_run("weights in MIC_WEIGHTS_DIR",
-                     frozen(paths.file("model_rgb8_native.h5"), paths.dir("lookup_env"),
-                            "native"));
+    done = train_run("weights in MIC_WEIGHTS_DIR", lookup("lookup_env"));
     check(contains(done.out, "  pretrained weights: " + to_utf8(named)) &&
-              same_kernels(saved(paths.dir("lookup_env")), ckpt::load(trained_checkpoint)),
+              same_kernels(saved(paths.dir("lookup_env")), trained),
           "weights in MIC_WEIGHTS_DIR: the folder the variable names is looked in first");
 
     // A named folder without the file falls through to ./weights.
     set_weights_dir(empty);
     done = train_run("MIC_WEIGHTS_DIR without the file", lookup("lookup_fallback"));
-    check(contains(done.out, "  pretrained weights: weights"),
+    check(contains(done.out, "  pretrained weights: weights") &&
+              contains(done.out, "tiny.weights.h5\n"),
           "MIC_WEIGHTS_DIR without the file: ./weights is used");
     set_weights_dir({});
   }
@@ -2617,8 +2844,9 @@ void check_sgd(const Paths& paths) {
                    ? 1
                    : 0;
   }
-  check(buffers == 62 && Json::parse(last.meta.extra).at("optimizer") == "sgd",
-        std::format("{}: the checkpoint has a momentum buffer per tensor ({})", label, buffers));
+  check(buffers == tiny_layout().trained && Json::parse(last.meta.extra).at("optimizer") == "sgd",
+        std::format("{}: the checkpoint has a momentum buffer per trained tensor ({} for {})",
+                    label, buffers, tiny_layout().trained));
 
   const fs::path halves_dir = paths.dir("sgd_halves");
   (void)train_run(label + ", first half", arguments(halves_dir, 2));
@@ -2647,9 +2875,45 @@ void check_sgd(const Paths& paths) {
 
 // ---- the loss options, the progress line -----------------------------------------------
 
+// The genuine classes' counts in a dataset's training split.
+std::vector<double> genuine_counts(const std::string& h5) {
+  const data::SnippetFile file = data::SnippetFile::open(h5);
+  std::vector<double> counts(static_cast<std::size_t>(file.hard_negative_index()), 0.0);
+  for (const std::int64_t row : file.split_rows(data::Split::train)) {
+    const auto label = static_cast<std::size_t>(file.labels()[static_cast<std::size_t>(row)]);
+    if (label < counts.size()) {
+      counts[label] += 1.0;
+    }
+  }
+  return counts;
+}
+
+// Effective-number class weights: (1 - beta) / (1 - beta^n) for a class of n
+// training samples, scaled so that the classes present average 1.
+std::vector<double> effective_number_weights(const std::vector<double>& counts, double beta) {
+  std::vector<double> raw(counts.size(), 0.0);
+  double sum = 0.0;
+  double present = 0.0;
+  for (std::size_t c = 0; c < counts.size(); ++c) {
+    if (counts[c] > 0.0) {
+      raw[c] = (1.0 - beta) / (1.0 - std::pow(beta, counts[c]));
+      sum += raw[c];
+      present += 1.0;
+    }
+  }
+  std::vector<double> weights(counts.size(), 1.0);
+  for (std::size_t c = 0; c < counts.size(); ++c) {
+    if (counts[c] > 0.0) {
+      weights[c] = raw[c] / (sum / present);
+    }
+  }
+  return weights;
+}
+
 void check_loss_options(const Paths& paths) {
   const std::string label = "loss options";
-  const std::string h5 = paths.file("model_rgb8_native.h5");
+  const Json facts = model_case(paths, "rgb8_native");
+  const std::string h5 = paths.file(facts.at("dataset").get<std::string>());
   const fs::path dir = paths.dir("loss_options");
   // --class-alpha-auto stands alone, right before the dataset file.
   const Run done = train_run(
@@ -2657,14 +2921,8 @@ void check_loss_options(const Paths& paths) {
               "--input-size", "native", "--epochs", "2", "--batch-size", "32", "--class-alpha",
               "alpha=2.5", "--class-alpha", "beta=0.5", "--logit-adjust", "1", "--hn-gamma", "4",
               "--hn-margin", "0.05", "--hn-alpha", "0.5", "--imbalance-ratio", "inf",
-              "--no-mining", "--amp", "--threads", "0", "--device", "cpu"});
-  const data::SnippetFile file = data::SnippetFile::open(h5);
-  const std::vector<std::int64_t> train_rows = file.split_rows(data::Split::train);
-  std::vector<std::int32_t> train_labels;
-  for (const std::int64_t row : train_rows) {
-    train_labels.push_back(file.labels()[static_cast<std::size_t>(row)]);
-  }
-  const std::vector<double> automatic = train::effective_number_alphas(train_labels, 3, 0.999);
+              "--no-mining", "--amp", "--threads", "0", "--device", "cpu", "--arch", "tiny"});
+  const std::vector<double> automatic = effective_number_weights(genuine_counts(h5), 0.999);
 
   check(contains(done.out, std::format("effective-number alphas (beta 0.999): alpha={:.3f}, "
                                        "beta={:.3f}, gamma={:.3f}\n",
@@ -2678,7 +2936,7 @@ void check_loss_options(const Paths& paths) {
         label + ": logit adjustment replaces the prior in the classifier's bias");
   check(contains(done.out, "--amp has no effect on the CPU"),
         label + ": --amp on the CPU is said to do nothing");
-  check(contains(done.out, "epoch draw: 152 genuine + 65 of 65 hard negatives\n"),
+  check(contains(done.out, TrainSplit(facts).draw(std::numeric_limits<double>::infinity()) + "\n"),
         label + ": the dataset file after a bare --class-alpha-auto is still the dataset");
 
   const RunDir run = read_run(label, dir, 2, 3);
@@ -2734,8 +2992,8 @@ void check_loss_options(const Paths& paths) {
 
 void check_option_wiring(const Paths& paths) {
   const std::string label = "option wiring";
-  const std::string tiny = paths.file("u8_no_test_split.h5");
-  const data::SnippetFile file = data::SnippetFile::open(tiny);
+  const std::string small = paths.file("u8_no_test_split.h5");
+  const data::SnippetFile file = data::SnippetFile::open(small);
   int run_number = 0;
   // The first epoch's training loss of a short run, and its checkpoint's
   // description. The run's directory is removed again.
@@ -2746,7 +3004,7 @@ void check_option_wiring(const Paths& paths) {
   };
   const auto outcome = [&](const std::vector<std::string>& options) {
     const fs::path dir = paths.dir(std::format("run_{}", run_number++));
-    (void)train_run(label, with(with({tiny, "--out-dir", to_utf8(dir), "--no-pretrained",
+    (void)train_run(label, with(with({small, "--out-dir", to_utf8(dir), "--no-pretrained",
                                       "--epochs", "1", "--seed", "2"},
                                      options),
                                 kCpu));
@@ -2812,11 +3070,7 @@ void check_option_wiring(const Paths& paths) {
           std::format("{}: {} changes the loss ({} against {})", label, what, loss, from));
   };
   {
-    std::vector<std::int32_t> train_labels;
-    for (const std::int64_t row : file.split_rows(data::Split::train)) {
-      train_labels.push_back(file.labels()[static_cast<std::size_t>(row)]);
-    }
-    const std::vector<double> alphas = train::effective_number_alphas(train_labels, 3, 0.999);
+    const std::vector<double> alphas = effective_number_weights(genuine_counts(small), 0.999);
     check(std::abs(alphas[0] - alphas[1]) > 0.01 || std::abs(alphas[1] - alphas[2]) > 0.01,
           label + ": the classes of the dataset are of different sizes");
     differs("--class-alpha-auto", frozen_with({"--class-alpha-auto"}).loss, base);
@@ -2843,7 +3097,7 @@ void check_option_wiring(const Paths& paths) {
             outcome({"--input-size", "32", "--batch-size", "16", "--lr", "1e-30",
                      "--weight-decay", "0"}).loss,
             base);
-    const std::vector<std::string> reseeded{tiny, "--out-dir", to_utf8(paths.dir("reseeded")),
+    const std::vector<std::string> reseeded{small, "--out-dir", to_utf8(paths.dir("reseeded")),
                                             "--no-pretrained", "--epochs", "1", "--seed", "3"};
     (void)train_run(label, with(with(reseeded, frozen), kCpu));
     differs("--seed 3", read_csv(paths.dir("reseeded") / "metrics.csv").number(0, "train_loss"),
@@ -2874,15 +3128,16 @@ void check_option_wiring(const Paths& paths) {
 
 void check_config_runs(const Paths& paths) {
   const std::string label = "config file";
-  const std::string tiny = paths.file("u8_no_test_split.h5");
+  const std::string small = paths.file("u8_no_test_split.h5");
   const fs::path config_path = paths.dir("options.json");
   {
     Json config = Json::object();
     config["_note"] = "a comment";
-    config["h5"] = tiny;
+    config["h5"] = small;
     config["epochs"] = 3;
     config["batch-size"] = 16;
     config["input_size"] = 32;
+    config["arch"] = "tiny";
     config["no_pretrained"] = true;
     config["device"] = "cpu";
     config["no_progress"] = true;
@@ -2900,7 +3155,7 @@ void check_config_runs(const Paths& paths) {
   const Run done = train_run(label, {"--config", to_utf8(config_path), "--epochs", "1",
                                      "--out-dir", to_utf8(first_dir)});
   check(contains(done.out, "note: --config: 'no_report' is an option of train.py") &&
-            contains(done.out, "dataset: " + tiny),
+            contains(done.out, "dataset: " + small),
         label + ": the dataset comes from the file; a train.py option is noted");
   const RunDir first = read_run(label, first_dir, 1, 3);
   if (!first.complete) {
@@ -2909,7 +3164,7 @@ void check_config_runs(const Paths& paths) {
   check(first.config.at("epochs") == 1 && first.config.at("batch_size") == 16 &&
             first.config.at("target_recall") == 0.5 && first.config.at("threads") == 2 &&
             first.config.at("input_size") == "32" && first.config.at("imbalance_ratio") == "inf" &&
-            first.config.at("no_pretrained") == true,
+            first.config.at("no_pretrained") == true && first.config.at("arch") == "tiny",
         label + ": the command line wins, the file fills the rest");
   check(done.err.empty(), label + ": no_progress from the file is honoured");
 
@@ -2935,7 +3190,7 @@ void check_config_runs(const Paths& paths) {
                               {paths.file("model_rgb8_native.h5"), "--config",
                                to_utf8(first_dir / "config.json"), "--out-dir",
                                to_utf8(third_dir), "--input-size", "native"});
-  check(contains(other.out, "  train: 152 genuine, 65 hard negatives\n"),
+  check(contains(other.out, TrainSplit(model_case(paths, "rgb8_native")).line()),
         label + ": a dataset on the command line wins over the file's");
 }
 
@@ -3107,9 +3362,7 @@ Moved moved_from(const std::vector<ckpt::Array>& model, const std::vector<ckpt::
       moved.final_layer = moved.final_layer || differs;
       continue;
     }
-    const bool statistic =
-        contains(array.name, "running_") || contains(array.name, "num_batches_tracked");
-    (statistic ? moved.statistics : moved.weights) += differs ? 1 : 0;
+    (is_statistic(array.name) ? moved.statistics : moved.weights) += differs ? 1 : 0;
   }
   return moved;
 }
@@ -3157,8 +3410,8 @@ void check_dry_run(const Paths& paths) {
   // Everything a run says before its first epoch, and then nothing.
   Run dry = run_cli(with(arguments(2), {"--dry-run"}));
   ++checks;
-  check(dry.code == 0 && contains(dry.out, "model: resnet18") &&
-            contains(dry.out, "epoch draw: 150 genuine + 150 of 600 hard negatives") &&
+  check(dry.code == 0 && contains(dry.out, "model: tiny, ") &&
+            contains(dry.out, TrainSplit(mined_case(paths)).draw(1.0)) &&
             dry.out.ends_with(said) && epoch_lines(dry.out) == 0,
         std::format("{}: the run is announced and not started ({})", label, tail(dry.out)));
   check(!fs::exists(dir), label + ": nothing is written, not even the directory");
@@ -3220,6 +3473,7 @@ void check_dry_run(const Paths& paths) {
 void check_ramp(const Paths& paths) {
   const std::string label = "ramp";
   const std::string h5 = paths.file("train_mined.h5");
+  const TrainSplit split(mined_case(paths));
   const auto arguments = [&](const fs::path& dir, int epochs) {
     return with({h5, "--out-dir", to_utf8(dir), "--epochs", std::to_string(epochs),
                  "--ramp-epochs", "2", "--imbalance-ratio-start", "1", "--imbalance-ratio", "2",
@@ -3233,7 +3487,7 @@ void check_ramp(const Paths& paths) {
                  "pressure ramp: 2 steps, one after each epoch that meets the recall target - "
                  "hard_negative's loss weight 0.1 to 0.5, imbalance ratio 1 to 2\n"),
         label + ": the run says what the ramp spans");
-  check(contains(done.out, "epoch draw: 150 genuine + 150 of 600 hard negatives"),
+  check(contains(done.out, split.draw(1.0)),
         label + ": the first epoch draws at the starting ratio");
   const RunDir straight = read_run(label, straight_dir, 7, 3);
   if (!straight.complete) {
@@ -3286,7 +3540,7 @@ void check_ramp(const Paths& paths) {
     (void)train_run(label + ", first part", arguments(cut_dir, cut_epochs));
     const Run resumed = train_run(label + ", resumed",
                                   with(arguments(cut_dir, 7), {"--resume", to_utf8(cut_dir)}));
-    check(contains(resumed.out, "epoch draw: 150 genuine + 225 of 600 hard negatives"),
+    check(contains(resumed.out, split.draw(1.5)),
           label + ", resumed: the first epoch draws at the ratio the ramp had reached");
     const RunDir cut = read_run(label + ", resumed", cut_dir, 7, 3);
     if (cut.complete) {
@@ -3295,11 +3549,11 @@ void check_ramp(const Paths& paths) {
   }
 
   // --recall-first, a level and what stands against it.
-  const std::string tiny = paths.file("u8_no_test_split.h5");
+  const std::string small = paths.file("u8_no_test_split.h5");
   const auto preset_run = [&](const std::string& name, std::vector<std::string> more) {
     const fs::path dir = paths.dir(name);
     const Run run = train_run(label + ", " + name,
-                              with(with({tiny, "--out-dir", to_utf8(dir), "--epochs", "1",
+                              with(with({small, "--out-dir", to_utf8(dir), "--epochs", "1",
                                          "--no-pretrained", "--input-size", "32"},
                                         more),
                                    kCpu));
@@ -3457,7 +3711,11 @@ void expect_controller_record(const std::string& label, const std::string& check
 
 void check_smart(const Paths& paths) {
   const std::string label = "smart";
-  const std::string h5 = paths.file("train_mined.h5");
+  const Json facts = mined_case(paths);
+  const std::string h5 = paths.file(facts.at("file").get<std::string>());
+  const TrainSplit split(facts);
+  std::vector<std::string> genuine_classes = facts.at("classes").get<std::vector<std::string>>();
+  genuine_classes.pop_back();
   const auto arguments = [&](const fs::path& dir, int epochs) {
     return with({h5, "--out-dir", to_utf8(dir), "--epochs", std::to_string(epochs), "--smart", "1",
                  "--lr-cycle-epochs", "2", "--pressure-step", "0.5", "--max-rewinds", "1",
@@ -3477,9 +3735,9 @@ void check_smart(const Paths& paths) {
   setup.hn_alpha_end = 0.3;
   setup.ratio_start = 1.0;
   setup.ratio_end = 2.0;
-  setup.genuine = 150;
-  setup.hard_negatives = 600;
-  setup.classes = {"kite", "loop", "mast"};
+  setup.genuine = split.genuine;
+  setup.hard_negatives = split.negatives;
+  setup.classes = genuine_classes;
   setup.base_alpha = {1.0, 1.0, 1.0};
   const std::string suffix(ckpt::kCheckpointSuffix);
   const auto snapshot_files = [&](const train::SmartController& controller) {
@@ -3620,7 +3878,7 @@ void check_smart(const Paths& paths) {
         fresh = fresh && all_zero(array);
       }
     }
-    check(slots == 186 && fresh,
+    check(slots == 3 * tiny_layout().trained && fresh,
           std::format("{}, rewind: the optimizer is a fresh one ({} tensors)", label, slots));
     const ckpt::Array* const seen = array_named(last.training, "miner.seen");
     check(seen != nullptr && !all_zero(*seen),
@@ -3653,11 +3911,11 @@ void check_smart(const Paths& paths) {
   expect_controller_record(label + ", ceiling", twelve.last_path(), after_twelve);
 
   // ---- --smart alone is level 3; its config starts the same run again
-  const std::string tiny = paths.file("u8_no_test_split.h5");
+  const std::string small = paths.file("u8_no_test_split.h5");
   {
     const fs::path level_dir = paths.dir("smart_level");
     const Run level = train_run(label + ", --smart alone",
-                                with({tiny, "--out-dir", to_utf8(level_dir), "--smart", "--epochs",
+                                with({small, "--out-dir", to_utf8(level_dir), "--smart", "--epochs",
                                       "2", "--no-pretrained", "--input-size", "32"},
                                      kCpu));
     check(contains(level.out,
@@ -3694,7 +3952,7 @@ void check_smart(const Paths& paths) {
     const fs::path patient_dir = paths.dir("smart_patience");
     const Run patient = train_run(
         label + ", patience",
-        with({tiny, "--out-dir", to_utf8(patient_dir), "--smart", "1", "--lr-cycle-epochs", "2",
+        with({small, "--out-dir", to_utf8(patient_dir), "--smart", "1", "--lr-cycle-epochs", "2",
               "--epochs", "10", "--patience", "1", "--lr", "1e-30", "--weight-decay", "0",
               "--min-threshold", "0.99", "--no-pretrained", "--input-size", "32"},
              kCpu));
@@ -3709,11 +3967,18 @@ void check_smart(const Paths& paths) {
 
 void check_rescue(const Paths& paths) {
   const std::string label = "rescue";
-  const std::string h5 = paths.file("train_mined.h5");
+  const Json facts = mined_case(paths);
+  const std::string h5 = paths.file(facts.at("file").get<std::string>());
+  const TrainSplit split(facts);
+  std::vector<std::string> genuine_classes = facts.at("classes").get<std::vector<std::string>>();
+  genuine_classes.pop_back();
+  // Up to nine draws of a class, so that one a sixteenth of the target behind
+  // is drawn twice: over seeds 0 to 7 the class furthest behind after the
+  // first cycle was an eighth of the target to all of it behind.
   const auto arguments = [&](const fs::path& dir, int epochs) {
     return with({h5, "--out-dir", to_utf8(dir), "--epochs", std::to_string(epochs), "--smart", "1",
                  "--lr-cycle-epochs", "2", "--rescue", "--rescue-alpha-max", "4",
-                 "--rescue-oversample-max", "3", "--keep-top-k", "0", "--class-alpha", "loop=0.5",
+                 "--rescue-oversample-max", "9", "--keep-top-k", "0", "--class-alpha", "loop=0.5",
                  "--imbalance-ratio", "1", "--patience", "0"},
                 kSmall);
   };
@@ -3726,14 +3991,14 @@ void check_rescue(const Paths& paths) {
   setup.controller.keep_top_k = 0;
   setup.controller.rescue = true;
   setup.controller.rescue_alpha_max = 4.0;
-  setup.controller.rescue_oversample_max = 3;
+  setup.controller.rescue_oversample_max = 9;
   setup.controller.rescue_ema = 0.5;
   setup.controller.target_recall = 0.8;
   setup.ratio_start = 1.0;
   setup.ratio_end = 1.0;
-  setup.genuine = 150;
-  setup.hard_negatives = 600;
-  setup.classes = {"kite", "loop", "mast"};
+  setup.genuine = split.genuine;
+  setup.hard_negatives = split.negatives;
+  setup.classes = genuine_classes;
   setup.base_alpha = {1.0, 0.5, 1.0};
 
   const fs::path dir = paths.dir("rescue_straight");
@@ -3824,7 +4089,7 @@ void check_ema(const Paths& paths) {
     }
     const ckpt::Array* const raw_fc = array_named(last.training, "raw.fc.weight");
     const ckpt::Array* const raw_conv = array_named(last.training, "raw.conv1.weight");
-    check(raw == last.model.size() && raw == 122 && paired,
+    check(raw == last.model.size() && names_of(last.model) == tiny_layout().names && paired,
           std::format("{}: the last checkpoint keeps the trained weights beside the averaged "
                       "ones ({} tensors)", label, raw));
     check(raw_fc != nullptr && raw_conv != nullptr &&
@@ -3832,13 +4097,15 @@ void check_ema(const Paths& paths) {
               raw_conv->data != array_named(last.model, "conv1.weight")->data,
           label + ": and the two differ");
     const Json extra = Json::parse(last.meta.extra);
-    // 300 samples an epoch in batches of 32: ten steps, the first of which
-    // sets the average.
-    check(extra.at("ema_decay") == 0.9 && extra.at("ema_updates") == 4 * 10 - 1,
-          std::format("{}: the checkpoint has the decay and the number of updates ({})", label,
-                      extra.at("ema_updates").dump()));
+    // Every genuine sample and as many hard negatives an epoch, in batches of
+    // 32; the first step of the run sets the average.
+    const TrainSplit split(mined_case(paths));
+    const std::int64_t steps = (split.genuine + split.budget(1.0) + 31) / 32;
+    check(extra.at("ema_decay") == 0.9 && extra.at("ema_updates") == 4 * steps - 1,
+          std::format("{}: the checkpoint has the decay and the number of updates ({} after {} "
+                      "steps)", label, extra.at("ema_updates").dump(), 4 * steps));
     const ckpt::Checkpoint best = ckpt::load(straight.best_path(), true, true);
-    check(!best.has_training && best.model.size() == 122,
+    check(!best.has_training && names_of(best.model) == tiny_layout().names,
           label + ": the best checkpoint holds the averaged weights alone");
   }
   {
@@ -3886,10 +4153,11 @@ void check_ema(const Paths& paths) {
   }
   // And averaging switched on for a run that had none.
   {
-    const std::string tiny = paths.file("u8_no_test_split.h5");
+    const std::string small = paths.file("u8_no_test_split.h5");
     const fs::path late_dir = paths.dir("ema_late");
     const std::vector<std::string> base =
-        with({tiny, "--out-dir", to_utf8(late_dir), "--no-pretrained", "--input-size", "32"}, kCpu);
+        with({small, "--out-dir", to_utf8(late_dir), "--no-pretrained", "--input-size", "32"},
+             kCpu);
     (void)train_run(label + ", a run without", with(base, {"--epochs", "1"}));
     const Run late = train_run(label + ", resumed with --ema",
                                with(base, {"--epochs", "2", "--ema", "--resume", to_utf8(late_dir)}));
@@ -3906,10 +4174,10 @@ void check_ema(const Paths& paths) {
   // averaged ones, for a rewind to train on from, and no optimizer. It is
   // not something to resume from, and both commands say so.
   {
-    const std::string tiny = paths.file("u8_no_test_split.h5");
+    const std::string small = paths.file("u8_no_test_split.h5");
     const fs::path smart_dir = paths.dir("ema_smart");
     const std::vector<std::string> base =
-        with({tiny, "--no-pretrained", "--input-size", "32", "--smart", "1", "--lr-cycle-epochs",
+        with({small, "--no-pretrained", "--input-size", "32", "--smart", "1", "--lr-cycle-epochs",
               "2", "--epochs", "2", "--ema", "0.9", "--patience", "0"},
              kCpu);
     (void)train_run(label + ", a smart run", with(base, {"--out-dir", to_utf8(smart_dir)}));
@@ -3942,7 +4210,10 @@ void check_ema(const Paths& paths) {
 void check_freeze(const Paths& paths) {
   const std::string label = "freeze";
   const std::string h5 = paths.file("train_mined.h5");
-  const std::string weights_path = paths.file("random_resnet18.weights.h5");
+  const Layout& tiny = tiny_layout();
+  const fs::path weights_file = paths.dir("tiny.weights.h5");
+  write_tiny_weights(weights_file);
+  const std::string weights_path = to_utf8(weights_file);
   const std::vector<std::string> common =
       with({"--input-size", "native", "--batch-size", "32", "--target-recall", "0.8",
             "--recall-agg", "macro", "--imbalance-ratio", "1", "--patience", "0",
@@ -3954,9 +4225,8 @@ void check_freeze(const Paths& paths) {
   const std::vector<std::string> from_file =
       with({h5, "--out-dir", to_utf8(dir), "--weights", weights_path}, common);
   const Run done = train_run(label, with(from_file, {"--epochs", "2"}));
-  check(contains(done.out,
-                 "  epoch 0: backbone frozen - training the final layer only (11.2 M "
-                 "parameters)\n") &&
+  check(contains(done.out, "  epoch 0: backbone frozen - training the final layer only (" +
+                               millions(tiny.backbone_parameters) + ")\n") &&
             !contains(done.out, "backbone unfrozen") && !contains(done.out, "warning: "),
         label + ": the run says the backbone is frozen");
   const RunDir frozen = read_run(label, dir, 2, 3);
@@ -3972,21 +4242,22 @@ void check_freeze(const Paths& paths) {
           std::format("{}: after two frozen epochs every weight before the final layer is the "
                       "file's, bit for bit ({} moved), and the final layer has trained", label,
                       moved.weights));
-    check(moved.statistics == 60,
-          std::format("{}: batch normalisation followed the data ({} of 60 statistics moved)",
-                      label, moved.statistics));
+    check(std::cmp_equal(moved.statistics, tiny.statistics),
+          std::format("{}: batch normalisation followed the data ({} of {} statistics moved)",
+                      label, moved.statistics, tiny.statistics));
   }
   const Run thawed = train_run(label + ", resumed",
                                with(from_file, {"--epochs", "3", "--resume", to_utf8(dir)}));
-  check(contains(thawed.out,
-                 "  epoch 2: backbone unfrozen - training all of it (11.2 M parameters)\n"),
+  check(contains(thawed.out, "  epoch 2: backbone unfrozen - training all of it (" +
+                                 millions(tiny.backbone_parameters) + ")\n"),
         label + ": a resumed run unfreezes at the epoch it should");
   const RunDir after = read_run(label + ", resumed", dir, 3, 3);
   if (after.complete) {
     const Moved moved = moved_from(ckpt::load(after.last_path()).model, start);
-    check(after.metrics.cell(2, "event") == "unfreeze" && moved.weights == 62 - 2,
-          std::format("{}: and then every weight trains ({} of 60 before the final layer moved)",
-                      label, moved.weights));
+    check(after.metrics.cell(2, "event") == "unfreeze" &&
+              std::cmp_equal(moved.weights, tiny.trained - 2),
+          std::format("{}: and then every weight trains ({} of {} before the final layer moved)",
+                      label, moved.weights, tiny.trained - 2));
   }
 
   // Cut while frozen.
@@ -4021,9 +4292,9 @@ void check_freeze(const Paths& paths) {
           label + ": the log marks both changes");
     expect_same_run(label + ", resumed while frozen", cut, straight);
     const Moved moved = moved_from(ckpt::load(straight.last_path()).model, initial);
-    check(!initial.empty() && moved.weights == 62 - 2,
-          std::format("{}: once released, every weight before the final layer trains ({} of 60 "
-                      "moved from the starting weights)", label, moved.weights));
+    check(!initial.empty() && std::cmp_equal(moved.weights, tiny.trained - 2),
+          std::format("{}: once released, every weight before the final layer trains ({} of {} "
+                      "moved from the starting weights)", label, moved.weights, tiny.trained - 2));
   }
 }
 
@@ -4032,6 +4303,10 @@ void check_freeze(const Paths& paths) {
 void check_crt(const Paths& paths) {
   const std::string label = "crt";
   const std::string h5 = paths.file("train_mined.h5");
+  // A re-training epoch draws as many samples as a main epoch: every genuine
+  // one and as many hard negatives.
+  const TrainSplit split(mined_case(paths));
+  const std::string drawn = std::to_string(split.genuine + split.budget(1.0));
   // The main run answers the imbalance in the ways a re-training puts aside:
   // a lighter hard_negative class (--hn-alpha's default of 0.25), a logit
   // offset and a mined draw.
@@ -4084,8 +4359,8 @@ void check_crt(const Paths& paths) {
       retrained_copy("crt_reinit", {"--crt-reinit", "--crt-lr", "1e-3"});
   check(contains(fresh_run.out,
                  "classifier re-training: 1 epoch(s) on the frozen features of " + best_name +
-                     ", from a fresh final layer; 300 samples an epoch drawn evenly over the "
-                     "classes, lr 1.00e-03\n"),
+                     ", from a fresh final layer; " + drawn +
+                     " samples an epoch drawn evenly over the classes, lr 1.00e-03\n"),
         label + ": --crt-reinit and --crt-lr are what the run says it does");
   check(fresh.complete && fresh.metrics.cell(4, "lr") == "1.000e-03" &&
             fresh.metrics.cell(4, "event") == "crt",
@@ -4130,8 +4405,8 @@ void check_crt(const Paths& paths) {
   const Run first = train_run(label + ", one epoch", with(arguments(dir), with(resume, {"--crt-epochs", "1"})));
   check(contains(first.out,
                  "classifier re-training: 1 epoch(s) on the frozen features of " + best_name +
-                     ", from the trained final layer; 300 samples an epoch drawn evenly over the "
-                     "classes, lr 3.00e-05\n") &&
+                     ", from the trained final layer; " + drawn +
+                     " samples an epoch drawn evenly over the classes, lr 3.00e-05\n") &&
             !contains(first.out, "nothing to do"),
         label + ": a finished run takes the re-training at a resume, on its best checkpoint");
   {
@@ -4182,7 +4457,7 @@ void check_crt(const Paths& paths) {
         untouched = untouched && all_zero(array);
       }
     }
-    check(before_final == 180 && untouched && final_moments,
+    check(before_final == 3 * (tiny_layout().trained - 2) && untouched && final_moments,
           std::format("{}: the optimizer is a new one - moments for the final layer and none "
                       "left of the main run's ({} tensors before it)", label, before_final));
   }
@@ -4211,8 +4486,8 @@ void check_crt(const Paths& paths) {
   // everything in one go.
   const Run second = train_run(label + ", carried on", with(arguments(dir), with(resume, {"--crt-epochs", "2"})));
   check(contains(second.out,
-                 "classifier re-training: 1 epoch(s) carrying on after 1 of them; 300 samples an "
-                 "epoch drawn evenly over the classes, lr 3.00e-05\n") &&
+                 "classifier re-training: 1 epoch(s) carrying on after 1 of them; " + drawn +
+                     " samples an epoch drawn evenly over the classes, lr 3.00e-05\n") &&
             epoch_lines(second.out) == 1,
         label + ": a run resumed part-way through its re-training carries on");
   const RunDir two = read_run(label + ", carried on", dir, 6, 3);
@@ -4389,15 +4664,15 @@ void check_confidence(const Paths& paths) {
   }
   // A file without the column.
   {
-    const std::string tiny = paths.file("u8_no_test_split.h5");
+    const std::string small = paths.file("u8_no_test_split.h5");
     const fs::path dir = paths.dir("no_column");
     const Run run = train_run(label + ", no column",
-                              with({tiny, "--out-dir", to_utf8(dir), "--epochs", "1",
+                              with({small, "--out-dir", to_utf8(dir), "--epochs", "1",
                                     "--no-pretrained", "--input-size", "32", "--confidence-weight",
                                     "0.5"},
                                    kCpu));
     const RunDir files = read_run(label + ", no column", dir, 1, 3);
-    check(contains(run.out, "note: --confidence-weight 0.5 has no effect: " + tiny +
+    check(contains(run.out, "note: --confidence-weight 0.5 has no effect: " + small +
                                 " has no 'confidence' column") &&
               files.complete && files.metrics.cell(0, "recall_weighted") == "0" &&
               !ckpt::load(files.best_path(), false).meta.confidence_weighting,
@@ -4668,8 +4943,7 @@ void check_cuda_runs(const Paths& paths) {
   }
 
   // The mined list, with the draw made on the GPU's numbers.
-  const Json cases = Json::parse(read_text(paths.fixtures / "train_cases.json"));
-  const auto planted = cases.at("mined").at("planted_rows").get<std::set<std::int64_t>>();
+  const auto planted = mined_case(paths).at("planted_rows").get<std::set<std::int64_t>>();
   const fs::path mined_dir = paths.dir("cuda_mined");
   (void)train_run(label + ", mined",
                   with({paths.file("train_mined.h5"), "--out-dir", to_utf8(mined_dir),
@@ -4678,15 +4952,9 @@ void check_cuda_runs(const Paths& paths) {
                         "--imbalance-ratio", "1", "--lr-schedule", "constant", "--warmup-epochs",
                         "0", "--patience", "0", "--device", "cuda"},
                        kQuiet));
-  const Table mined = read_csv(mined_dir / "mined_hard_negatives.csv");
-  int top12 = 0;
-  int top40 = 0;
-  for (std::size_t r = 0; r < std::min<std::size_t>(40, mined.rows.size()); ++r) {
-    const bool is_planted = planted.contains(static_cast<std::int64_t>(mined.number(r, "h5_row")));
-    top12 += is_planted && r < 12 ? 1 : 0;
-    top40 += is_planted ? 1 : 0;
-  }
-  check(top12 >= 9 && top40 >= 11,
+  const std::size_t top12 = planted_in_top(mined_dir, planted, 12);
+  const std::size_t top40 = planted_in_top(mined_dir, planted, 40);
+  check(top12 + 3 >= planted.size() && top40 + 1 >= planted.size(),
         std::format("{}: the planted look-alikes head the mined list ({} in the first 12, {} in "
                     "the first 40)", label, top12, top40));
 
@@ -4734,7 +5002,7 @@ void check_cuda_runs(const Paths& paths) {
                 "again, and the re-training follows it");
 }
 
-int run(const fs::path& fixtures, const std::string& only) {
+int run(const fs::path& fixtures, const std::vector<std::string>& only) {
   Paths paths;
   paths.fixtures = fs::absolute(fixtures);
   paths.out = paths.fixtures / "train_out";
@@ -4746,7 +5014,9 @@ int run(const fs::path& fixtures, const std::string& only) {
 
   std::vector<std::string> ran;
   const auto wanted = [&](const std::string& name) {
-    if (!only.empty() && !contains(name, only)) {
+    if (!only.empty() && std::none_of(only.begin(), only.end(), [&](const std::string& part) {
+          return contains(name, part);
+        })) {
       return false;
     }
     ran.push_back(name);
@@ -4759,15 +5029,25 @@ int run(const fs::path& fixtures, const std::string& only) {
       fail(std::format("{}: stopped by: {}", name, problem.what()));
     }
   };
+  // How long each section took, for the last line.
+  std::vector<std::string> times;
+  const auto timed = [&](const std::string& name, const std::function<void()>& body) {
+    const auto start = std::chrono::steady_clock::now();
+    body();
+    const std::chrono::duration<double> took = std::chrono::steady_clock::now() - start;
+    times.push_back(std::format("{} {:.1f}", name, took.count()));
+  };
   if (wanted("parts")) {
-    guarded("rng", check_rng);
-    guarded("miner", check_miner);
-    guarded("cap sampler", check_cap_sampler);
-    guarded("balanced sampler", check_balanced_sampler);
-    guarded("gather", check_gather);
-    guarded("schedule", check_schedule);
-    guarded("controller", check_controller);
-    guarded("options", check_options);
+    timed("parts", [&] {
+      guarded("rng", check_rng);
+      guarded("miner", check_miner);
+      guarded("cap sampler", check_cap_sampler);
+      guarded("balanced sampler", check_balanced_sampler);
+      guarded("gather", check_gather);
+      guarded("schedule", check_schedule);
+      guarded("controller", check_controller);
+      guarded("options", check_options);
+    });
   }
   const int part_checks = checks;
 
@@ -4784,13 +5064,14 @@ int run(const fs::path& fixtures, const std::string& only) {
     scoped.out = paths.out / folder;
     fs::create_directories(scoped.out);
     const std::size_t before = problems.size();
-    guarded(name, [&] { body(scoped); });
+    timed(name, [&] { guarded(name, [&] { body(scoped); }); });
     if (problems.size() == before) {
       std::error_code ignored;
       fs::remove_all(scoped.out, ignored);
     }
   };
-  const bool cuda = cuda_available();
+  const Machine here = machine();
+  const bool cuda = here.cuda;
   section("base run", check_base_run);
   section("mined run", check_mined_and_resumed);
   section("weights", check_weights);
@@ -4818,13 +5099,15 @@ int run(const fs::path& fixtures, const std::string& only) {
     std::cout << "FAIL " << problem << '\n';
   }
   if (ran.empty()) {
-    std::cout << std::format("FAIL no section is named like '{}'\n", only);
+    std::cout << std::format("FAIL no section is named like '{}'\n", join(only, "', '"));
     return 1;
   }
+  std::cout << "seconds: " << join(times, ", ") << '\n';
   std::cout << std::format(
       "{} checks of the parts and {} of whole runs{} - mic train ran {} times and refused {}{}, "
       "{} failed\n",
-      part_checks, checks - part_checks, cuda ? " (on the CPU and on CUDA)" : " (on the CPU)",
+      part_checks, checks - part_checks,
+      std::format(" (on {} CPU threads{})", here.threads, cuda ? " and on CUDA" : ""),
       train_runs, train_refusals,
       only.empty() ? std::string() : " - sections: " + join(ran, ", "), problems.size());
   return problems.empty() ? 0 : 1;
@@ -4833,12 +5116,23 @@ int run(const fs::path& fixtures, const std::string& only) {
 }  // namespace
 
 int main(int argc, char** argv) {
-  if (argc != 2 && argc != 3) {
-    std::cerr << "usage: mic_train_test FIXTURE_DIR [SECTION]\n";
+  if (argc < 2) {
+    std::cerr << "usage: mic_train_test FIXTURE_DIR [SECTION...]\n";
     return 2;
   }
+  // The tiny network's arithmetic is too small to share among many threads:
+  // on a dozen, a run takes several times as long as on two, all of it spent
+  // handing work between them. Two, unless the person running the test says
+  // otherwise. (LibTorch reads this at its first parallel step.)
+  if (std::getenv("OMP_NUM_THREADS") == nullptr) {
+#ifdef _WIN32
+    _putenv_s("OMP_NUM_THREADS", "2");
+#else
+    setenv("OMP_NUM_THREADS", "2", 0);
+#endif
+  }
   try {
-    return run(mic::util::to_path(argv[1]), argc == 3 ? argv[2] : "");
+    return run(mic::util::to_path(argv[1]), std::vector<std::string>(argv + 2, argv + argc));
   } catch (const std::exception& error) {
     std::cout << "FAIL stopped by: " << error.what() << '\n';
     return 1;
