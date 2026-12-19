@@ -193,6 +193,8 @@ if(MIC_BUILD_TESTS)
     tests/kit/kit.cpp
     tests/kit/lzf.cpp
     tests/kit/metric_cases.cpp
+    tests/kit/model_data.cpp
+    tests/kit/net_file.cpp
     tests/kit/oracle_detect.cpp
     tests/kit/oracle_image.cpp
     tests/kit/oracle_metrics.cpp
@@ -209,8 +211,21 @@ if(MIC_BUILD_TESTS)
   target_include_directories(mic_kit SYSTEM PRIVATE "${Stb_INCLUDE_DIR}")
   target_link_libraries(mic_kit PRIVATE TIFF::TIFF ${MIC_TURBOJPEG_TARGET} ZLIB::ZLIB)
 
+  # The part of the kit that runs mic: the model cases are trained by `mic
+  # train` itself, and LibTorch writes a .pth the way torch.save does.
+  add_library(mic_kit_models STATIC tests/kit/model_cases.cpp)
+  if(MSVC)
+    # As for mic_engine; the pickle header also instantiates one of LibTorch's
+    # templates that narrows (torch/csrc/dynamo/compiled_autograd.h).
+    target_compile_options(mic_kit_models PRIVATE /wd4244 /wd4267 /wd4702)
+  endif()
+  target_compile_definitions(mic_kit_models PRIVATE
+                             MIC_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
+  target_link_libraries(mic_kit_models PUBLIC mic_kit
+                                       PRIVATE mic_cli ${TORCH_LIBRARIES} mic_warnings)
+
   add_executable(mic_make_fixtures tests/make_fixtures.cpp)
-  target_link_libraries(mic_make_fixtures PRIVATE mic_kit mic_warnings)
+  target_link_libraries(mic_make_fixtures PRIVATE mic_kit mic_kit_models mic_warnings)
   add_test(NAME make_fixtures COMMAND mic_make_fixtures "${MIC_TEST_FIXTURES}")
   set_tests_properties(make_fixtures PROPERTIES FIXTURES_SETUP test_data)
 
@@ -295,7 +310,7 @@ if(MIC_BUILD_TESTS)
                                                 nlohmann_json::nlohmann_json mic_warnings)
   add_test(NAME search COMMAND mic_search_test "${MIC_TEST_FIXTURES}")
   if(WIN32)
-    set_tests_properties(fixtures evaluate infer optimize train search
+    set_tests_properties(make_fixtures fixtures evaluate infer optimize train search
                          PROPERTIES ENVIRONMENT_MODIFICATION
                          "PATH=path_list_prepend:${TORCH_INSTALL_PREFIX}/lib")
   endif()

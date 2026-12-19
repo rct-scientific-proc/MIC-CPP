@@ -289,7 +289,10 @@ std::vector<OptionSpec> option_specs(Options& o) {
       "starting weights, a --resume checkpoint - print what the run would start with, and "
       "stop: nothing is trained and nothing is written");
 
-  add("arch", &o.arch, model, "The network").choices = {"resnet18", "resnet34", "resnet50"};
+  add("arch", &o.arch, model,
+      "The network. tiny is ResNet-18 cut to one block per stage and an eighth of the "
+      "channels: no pretrained weights exist for it; it is for trying a dataset quickly")
+      .choices = {"resnet18", "resnet34", "resnet50", "tiny"};
   add("weights", &o.weights, model,
       "Pretrained weights to start from: a state dict saved by PyTorch (torchvision's "
       "resnet18-f37072fd.pth, as downloaded), a .weights.h5 file, or a checkpoint of an "
@@ -667,7 +670,7 @@ void resolve(Options& o, const std::vector<std::string>& given) {
     o.rescue_ema = preset.rescue_ema;
   }
 
-  one_of("--arch", o.arch, {"resnet18", "resnet34", "resnet50"});
+  one_of("--arch", o.arch, {"resnet18", "resnet34", "resnet50", "tiny"});
   one_of("--lr-schedule", o.lr_schedule, {"cosine", "constant"});
   one_of("--optimizer", o.optimizer, {"adamw", "sgd"});
   one_of("--device", o.device, {"auto", "cuda", "cpu"});

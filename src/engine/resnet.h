@@ -1,9 +1,14 @@
-// ResNet-18/34/50.
+// ResNet-18/34/50, and a tiny one.
 //
 // LibTorch ships no model zoo, so the networks are defined here. Module and
 // parameter names follow torchvision's (conv1, bn1, layer1.0.conv1,
 // layer1.0.downsample.0, fc, ...) so a torchvision state dict maps onto these
 // modules key for key - that is how the pretrained ImageNet weights get in.
+//
+// `tiny` is ResNet-18's shape cut down: one block per stage, an eighth of
+// the channels (8, 16, 32, 64), about 80 thousand parameters against 11.7
+// million. No pretrained weights exist for it. It is there for the tests and
+// for trying a dataset or a pipeline end to end in seconds.
 #pragma once
 
 #include <torch/torch.h>
@@ -15,7 +20,7 @@
 
 namespace mic::engine {
 
-enum class Arch { resnet18, resnet34, resnet50 };
+enum class Arch { resnet18, resnet34, resnet50, tiny };
 
 // Throws std::invalid_argument for a name that is not one of arch_names().
 Arch parse_arch(std::string_view name);

@@ -10,6 +10,8 @@
 //
 // No Python, and no answer computed by the code under test: see tests/kit.
 #include "kit/kit.h"
+#include "kit/model_cases.h"
+#include "kit/model_data.h"
 
 #include <algorithm>
 #include <chrono>
@@ -37,6 +39,9 @@ const std::vector<Group>& groups() {
       {"metrics", [](const fs::path& out) { return mic::kit::write_metric_fixtures(out, 0); }},
       {"detect", [](const fs::path& out) { return mic::kit::write_detect_fixtures(out, 0); }},
       {"images", [](const fs::path& out) { return mic::kit::write_image_fixtures(out, 0); }},
+      {"train", [](const fs::path& out) { return mic::kit::write_train_fixtures(out, 3); }},
+      {"torch", [](const fs::path& out) { return mic::kit::write_torch_fixtures(out, 5); }},
+      {"models", [](const fs::path& out) { return mic::kit::write_model_fixtures(out, 0); }},
   };
   return all;
 }

@@ -787,7 +787,8 @@ ckpt::Checkpoint read_torch_weights(const std::string& path) {
   }
   const Arch arch = names.contains("layer1.0.conv3.weight")   ? Arch::resnet50
                     : names.contains("layer1.2.conv1.weight") ? Arch::resnet34
-                                                              : Arch::resnet18;
+                    : names.contains("layer1.1.conv1.weight") ? Arch::resnet18
+                                                              : Arch::tiny;
   weights.meta.arch = std::string(arch_name(arch));
   weights.meta.outputs = last->shape[0];
   weights.meta.in_channels = static_cast<int>(first->shape[1]);

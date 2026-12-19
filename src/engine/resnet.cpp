@@ -43,14 +43,19 @@ std::array<int, 4> stage_depths(Arch arch) {
     case Arch::resnet34:
     case Arch::resnet50:
       return {3, 4, 6, 3};
+    case Arch::tiny:
+      return {1, 1, 1, 1};
   }
   throw std::invalid_argument("unknown architecture");
 }
 
+// The width of the stem and of the first stage; each later stage doubles it.
+std::int64_t base_width(Arch arch) { return arch == Arch::tiny ? 8 : 64; }
+
 }  // namespace
 
 const std::vector<std::string>& arch_names() {
-  static const std::vector<std::string> names{"resnet18", "resnet34", "resnet50"};
+  static const std::vector<std::string> names{"resnet18", "resnet34", "resnet50", "tiny"};
   return names;
 }
 
@@ -64,8 +69,11 @@ Arch parse_arch(std::string_view name) {
   if (name == "resnet50") {
     return Arch::resnet50;
   }
+  if (name == "tiny") {
+    return Arch::tiny;
+  }
   throw std::invalid_argument("unknown architecture '" + std::string(name) +
-                              "' (expected resnet18, resnet34 or resnet50)");
+                              "' (expected resnet18, resnet34, resnet50 or tiny)");
 }
 
 std::string_view arch_name(Arch arch) {
@@ -76,6 +84,8 @@ std::string_view arch_name(Arch arch) {
       return "resnet34";
     case Arch::resnet50:
       return "resnet50";
+    case Arch::tiny:
+      return "tiny";
   }
   return "unknown";
 }
@@ -129,21 +139,23 @@ ResNetImpl::ResNetImpl(Arch arch_, std::int64_t num_classes, std::int64_t in_cha
     : arch(arch_) {
   const std::array<int, 4> depths = stage_depths(arch);
   const bool bottleneck = arch == Arch::resnet50;
-  std::int64_t inplanes = 64;
+  const std::int64_t width = base_width(arch);
+  std::int64_t inplanes = width;
 
   conv1 = register_module(
-      "conv1", torch::nn::Conv2d(
-                   torch::nn::Conv2dOptions(in_channels, 64, 7).stride(2).padding(3).bias(false)));
-  bn1 = register_module("bn1", torch::nn::BatchNorm2d(64));
+      "conv1",
+      torch::nn::Conv2d(
+          torch::nn::Conv2dOptions(in_channels, width, 7).stride(2).padding(3).bias(false)));
+  bn1 = register_module("bn1", torch::nn::BatchNorm2d(width));
 
   const auto stage = [&](std::int64_t planes, int blocks, std::int64_t stride) {
     return bottleneck ? make_layer<Bottleneck>(inplanes, planes, blocks, stride)
                       : make_layer<BasicBlock>(inplanes, planes, blocks, stride);
   };
-  layer1 = register_module("layer1", stage(64, depths[0], 1));
-  layer2 = register_module("layer2", stage(128, depths[1], 2));
-  layer3 = register_module("layer3", stage(256, depths[2], 2));
-  layer4 = register_module("layer4", stage(512, depths[3], 2));
+  layer1 = register_module("layer1", stage(width, depths[0], 1));
+  layer2 = register_module("layer2", stage(width * 2, depths[1], 2));
+  layer3 = register_module("layer3", stage(width * 4, depths[2], 2));
+  layer4 = register_module("layer4", stage(width * 8, depths[3], 2));
   fc = register_module("fc", torch::nn::Linear(inplanes, num_classes));
 
   // torchvision's initialisation: He-normal (fan_out) convolutions. BatchNorm

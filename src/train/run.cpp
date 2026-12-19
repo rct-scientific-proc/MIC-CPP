@@ -700,6 +700,13 @@ RunResult run(const Options& o, const std::string& config_json, std::ostream& lo
     const std::string weights_path = o.weights.empty() ? find_weights(o.arch) : o.weights;
     if (weights_path.empty()) {
       const std::vector<std::string> published = published_weights(o.arch);
+      if (published.empty()) {
+        throw std::runtime_error(std::format(
+            "no pretrained weights exist for {}: start from random weights with "
+            "--no-pretrained, or name a file with --weights (or put {}.weights.h5 in the "
+            "folder the MIC_WEIGHTS_DIR environment variable names, or in ./weights)",
+            o.arch, o.arch));
+      }
       throw std::runtime_error(std::format(
           "no pretrained weights for {}: name a file with --weights, or put {} in the folder "
           "the MIC_WEIGHTS_DIR environment variable names (or in ./weights), or start from "
