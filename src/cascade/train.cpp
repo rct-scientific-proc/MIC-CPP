@@ -106,34 +106,6 @@ void transform_point(double& x, double& y, int symmetry, double size) noexcept {
   }
 }
 
-// The tile of size x size pixels at (x0, y0) of the image, turned by the
-// symmetry, into out; zeros where the image ends.
-void cut_tile(const Bytes& image, std::int64_t x0, std::int64_t y0, std::int64_t size,
-              int symmetry, std::span<std::uint8_t> out) {
-  std::fill(out.begin(), out.end(), std::uint8_t{0});
-  const std::int64_t rows = std::min(size, image.height - y0);
-  const std::int64_t columns = std::min(size, image.width - x0);
-  const std::int64_t c = image.channels;
-  for (std::int64_t r = 0; r < rows; ++r) {
-    for (std::int64_t q = 0; q < columns; ++q) {
-      std::int64_t row = r;
-      std::int64_t column = q;
-      if ((symmetry & 4) != 0) {
-        std::swap(row, column);
-      }
-      if ((symmetry & 1) != 0) {
-        column = size - 1 - column;
-      }
-      if ((symmetry & 2) != 0) {
-        row = size - 1 - row;
-      }
-      std::memcpy(out.data() + (row * size + column) * c,
-                  image.values.data() + ((y0 + r) * image.width + x0 + q) * c,
-                  static_cast<std::size_t>(c));
-    }
-  }
-}
-
 struct Tile {
   std::size_t image = 0;
   std::int64_t x0 = 0;

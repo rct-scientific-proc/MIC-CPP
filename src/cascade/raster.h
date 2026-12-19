@@ -50,6 +50,15 @@ std::pair<std::int64_t, std::int64_t> resampled_size(std::int64_t width, std::in
                                                      double metres_x, double metres_y,
                                                      double metres, std::int64_t pixels);
 
+// The tile of size x size pixels whose corner is (x0, y0) of the image (not
+// before the image's own), turned by one of the eight symmetries of a
+// square, into out's (size, size, channels) bytes; zeros where the image
+// ends. The symmetry's bit 4 swaps the axes, then bit 1 turns x over and
+// bit 2 y: the image's pixel (y0 + r, x0 + q) lands at row r and column q,
+// swapped for bit 4, then counted from the far side for bits 1 and 2.
+void cut_tile(const Bytes& image, std::int64_t x0, std::int64_t y0, std::int64_t size,
+              int symmetry, std::span<std::uint8_t> out);
+
 // Index i of an axis of n pixels, mirrored past the edges as numpy's
 // "symmetric" padding: -1 is 0, -2 is 1, n is n - 1, and on.
 std::int64_t mirror(std::int64_t i, std::int64_t n) noexcept;

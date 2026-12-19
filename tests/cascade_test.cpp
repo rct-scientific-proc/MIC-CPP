@@ -440,6 +440,58 @@ void check_stretch_shortcuts() {
   expect(bands_checked == sizes.size() * 5 * 4, "stretch shortcuts: every band checked");
 }
 
+// A tile is cut a row at a time, or in fixed steps through its bytes: for
+// every symmetry, band count and place - inside the image, over its right
+// and lower edges, larger than the image - the bytes must be those of the
+// rule applied pixel by pixel.
+void check_tiles() {
+  mic::util::Rng rng(0x711E5ULL);
+  std::size_t checked = 0;
+  for (const std::int64_t channels : {std::int64_t{1}, std::int64_t{3}, std::int64_t{4}}) {
+    cascade::Bytes image{37, 29, channels, {}};
+    image.values.resize(static_cast<std::size_t>(37 * 29 * channels));
+    for (std::uint8_t& value : image.values) {
+      value = static_cast<std::uint8_t>(1 + rng.below(255));  // never the 0 of the padding
+    }
+    struct Place {
+      std::int64_t x0, y0, size;
+    };
+    for (const Place& p : {Place{0, 0, 16}, Place{5, 7, 16}, Place{21, 13, 16}, Place{30, 20, 16},
+                           Place{0, 0, 64}, Place{36, 28, 8}, Place{3, 2, 1}}) {
+      for (int symmetry = 0; symmetry < 8; ++symmetry) {
+        const auto bytes = static_cast<std::size_t>(p.size * p.size * channels);
+        std::vector<std::uint8_t> want(bytes, 0);
+        for (std::int64_t r = 0; r < p.size && p.y0 + r < image.height; ++r) {
+          for (std::int64_t q = 0; q < p.size && p.x0 + q < image.width; ++q) {
+            std::int64_t row = r;
+            std::int64_t column = q;
+            if ((symmetry & 4) != 0) {
+              std::swap(row, column);
+            }
+            if ((symmetry & 1) != 0) {
+              column = p.size - 1 - column;
+            }
+            if ((symmetry & 2) != 0) {
+              row = p.size - 1 - row;
+            }
+            for (std::int64_t k = 0; k < channels; ++k) {
+              want[static_cast<std::size_t>((row * p.size + column) * channels + k)] =
+                  image.at(p.y0 + r, p.x0 + q, k);
+            }
+          }
+        }
+        std::vector<std::uint8_t> got(bytes, 0xAA);  // what was there before must not show
+        cascade::cut_tile(image, p.x0, p.y0, p.size, symmetry, got);
+        expect(got == want,
+               std::format("a tile of {} at ({}, {}), symmetry {}, {} bands", p.size, p.x0, p.y0,
+                           symmetry, channels));
+        ++checked;
+      }
+    }
+  }
+  expect(checked == 3 * 7 * 8, "tiles: every case checked");
+}
+
 void check_splits(const Json& cases, const Json& invalid) {
   for (const Json& c : cases) {
     const auto paths = c.at("paths").get<std::vector<std::string>>();
@@ -848,6 +900,7 @@ int main(int argc, char** argv) {
     check_refusals(fixtures, cases.at("refusals"));
     check_stretch(fixtures, h5, cases.at("stretch"));
     check_stretch_shortcuts();
+    check_tiles();
     check_splits(cases.at("splits"), cases.at("invalid_splits"));
     check_radius(cases.at("radius"));
     check_chips(h5, cases.at("chips"));

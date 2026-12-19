@@ -197,6 +197,56 @@ std::pair<std::int64_t, std::int64_t> resampled_size(std::int64_t width, std::in
   return {side(width, metres_x), side(height, metres_y)};
 }
 
+void cut_tile(const Bytes& image, std::int64_t x0, std::int64_t y0, std::int64_t size,
+              int symmetry, std::span<std::uint8_t> out) {
+  std::fill(out.begin(), out.end(), std::uint8_t{0});
+  const std::int64_t rows = std::min(size, image.height - y0);
+  const std::int64_t columns = std::min(size, image.width - x0);
+  const std::int64_t c = image.channels;
+  // Where the tile's pixel (r, q) lands in out.
+  const auto place = [&](std::int64_t r, std::int64_t q) {
+    std::int64_t row = r;
+    std::int64_t column = q;
+    if ((symmetry & 4) != 0) {
+      std::swap(row, column);
+    }
+    if ((symmetry & 1) != 0) {
+      column = size - 1 - column;
+    }
+    if ((symmetry & 2) != 0) {
+      row = size - 1 - row;
+    }
+    return (row * size + column) * c;
+  };
+  // One pixel on along the image's row is the same step through out all the
+  // way: a pixel on, a pixel back, or a row up or down. Where it is a pixel
+  // on, the row is copied whole.
+  const std::int64_t step = place(0, 1) - place(0, 0);
+  if (columns <= 0) {
+    return;
+  }
+  std::uint8_t* const target = out.data();
+  for (std::int64_t r = 0; r < rows; ++r) {
+    const std::uint8_t* source = image.values.data() + ((y0 + r) * image.width + x0) * c;
+    std::int64_t at = place(r, 0);
+    if (step == c) {
+      std::memcpy(target + at, source, static_cast<std::size_t>(columns * c));
+    } else if (c == 3) {
+      for (std::int64_t q = 0; q < columns; ++q, source += 3, at += step) {
+        target[at] = source[0];
+        target[at + 1] = source[1];
+        target[at + 2] = source[2];
+      }
+    } else {
+      for (std::int64_t q = 0; q < columns; ++q, source += c, at += step) {
+        for (std::int64_t k = 0; k < c; ++k) {
+          target[at + k] = source[k];
+        }
+      }
+    }
+  }
+}
+
 std::int64_t mirror(std::int64_t i, std::int64_t n) noexcept {
   const std::int64_t period = 2 * n;
   std::int64_t r = i % period;
