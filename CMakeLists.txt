@@ -189,16 +189,25 @@ if(MIC_BUILD_TESTS)
     tests/kit/datasets.cpp
     tests/kit/detect_cases.cpp
     tests/kit/h5w.cpp
+    tests/kit/image_files.cpp
     tests/kit/kit.cpp
     tests/kit/lzf.cpp
     tests/kit/metric_cases.cpp
-    tests/kit/oracle_metrics.cpp
     tests/kit/oracle_detect.cpp
+    tests/kit/oracle_image.cpp
+    tests/kit/oracle_metrics.cpp
+    tests/kit/scene_files.cpp
     tests/kit/snippets.cpp
   )
   target_include_directories(mic_kit PUBLIC src tests)
   target_link_libraries(mic_kit PUBLIC mic_h5 nlohmann_json::nlohmann_json
                                 PRIVATE mic_warnings)
+  # Image files: TIFF through libtiff, JPEG through TurboJPEG, 8-bit PNG and
+  # BMP through stb_image_write (third-party code: its header is a system
+  # one, so mic's warning flags pass over it), the other PNGs on zlib.
+  find_package(ZLIB REQUIRED)
+  target_include_directories(mic_kit SYSTEM PRIVATE "${Stb_INCLUDE_DIR}")
+  target_link_libraries(mic_kit PRIVATE TIFF::TIFF ${MIC_TURBOJPEG_TARGET} ZLIB::ZLIB)
 
   add_executable(mic_make_fixtures tests/make_fixtures.cpp)
   target_link_libraries(mic_make_fixtures PRIVATE mic_kit mic_warnings)
@@ -226,7 +235,8 @@ if(MIC_BUILD_TESTS)
                                               mic_warnings)
   add_test(NAME checkpoint COMMAND mic_ckpt_test "${MIC_TEST_FIXTURES}")
 
-  # libtiff directly: the test writes TIFFs in the forms Pillow does not.
+  # libtiff directly: the test writes more TIFF forms of its own (tiles,
+  # planes, many bands, deep integers) and reads them back.
   add_executable(mic_image_test tests/image_test.cpp)
   target_link_libraries(mic_image_test PRIVATE mic_image mic_h5 TIFF::TIFF
                                                nlohmann_json::nlohmann_json mic_warnings)
