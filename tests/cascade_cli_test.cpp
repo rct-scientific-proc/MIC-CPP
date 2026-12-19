@@ -10,8 +10,18 @@
 // The fixtures are mic_make_fixtures' (group "cascade"; the answers in
 // cascade/cascade_cases.json). Everything written goes to
 // <fixtures>/cascade_cli_scratch, removed at the start and, when every check
-// passed, at the end. About 15 s on four CPU threads: a tiny network, 40
+// passed, at the end. About 15 s on four CPU threads: a tiny network, 60
 // epochs of 128-pixel tiles, then 20 of a classifier on 32-pixel chips.
+//
+// The bounds are loose on purpose. A network this small, trained this
+// briefly, comes out differently on another platform's arithmetic as it
+// does for another seed. Over seeds 0 to 6 on Windows the detector's
+// validation AP was 0.91 to 1.0; at the floor, on the test images, it found
+// 16 to 18 of the 18 objects with 4 to 15 false alarms an image, and the
+// cascade kept all but at most 2 of those finds and at most a third of the
+// false alarms. Objects of 8 m (a Gaussian of radius 1, not a single cell)
+// and 60 epochs rather than 40 are what make it that steady: at 6 m and 40
+// epochs the validation AP ranged from 0.09 to 1.0.
 #include "cascade/detector_file.h"
 #include "cli_support.h"
 #include "h5/h5.h"
@@ -34,6 +44,7 @@
 #include <set>
 #include <string>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -170,8 +181,9 @@ void check_pipeline(const fs::path& fixtures, const Json& cases, const fs::path&
   // ---- detect-train
   auto start = Clock::now();
   const Run trained = run_mic(args({"detect-train", project, "--metres", "12", "--pixels", "24",
-                                    "--tile", "128", "--arch", "tiny", "--no-pretrained",
-                                    "--epochs", "40", "--batch-size", "4", "--lr", "2e-3",
+                                    "--object-metres", "8", "--tile", "128", "--arch", "tiny",
+                                    "--no-pretrained", "--epochs", "60", "--batch-size", "4",
+                                    "--lr", "2e-3",
                                     "--out-dir", to_utf8(detector_dir)}));
   std::cout << std::format("detect-train: {:.1f} s\n", seconds(start));
   if (!ran("detect-train", trained)) {
@@ -181,8 +193,8 @@ void check_pipeline(const fs::path& fixtures, const Json& cases, const fs::path&
                            "config.json"}) {
     expect(fs::exists(detector_dir / name), std::format("detect-train left no {}", name));
   }
-  expect(mic::test::split_lines(read_text(detector_dir / "metrics.csv")).size() == 41,
-         "metrics.csv: a header and 40 epochs");
+  expect(mic::test::split_lines(read_text(detector_dir / "metrics.csv")).size() == 61,
+         "metrics.csv: a header and 60 epochs");
   // The splits: each image's, as the cases have them for 70,15,15 and seed 0.
   const Json splits = Json::parse(read_text(detector_dir / "splits.json"));
   std::vector<std::string> want_splits;
@@ -210,10 +222,10 @@ void check_pipeline(const fs::path& fixtures, const Json& cases, const fs::path&
   const cascade::DetectorMeta& meta = file.meta;
   expect(meta.classes == learn.at("classes").get<std::vector<std::string>>() &&
              meta.bands == 3 && meta.metres == 12.0 && meta.pixels == 24 &&
-             meta.object_metres == 6.0 && meta.match_metres == 3.0 &&
-             meta.suppress_metres == 6.0 && meta.splits.size() == listed.size(),
+             meta.object_metres == 8.0 && meta.match_metres == 4.0 &&
+             meta.suppress_metres == 8.0 && meta.splits.size() == listed.size(),
          "the detector's file: what it was trained for");
-  expect(meta.epoch >= 1 && meta.epoch <= 40 &&
+  expect(meta.epoch >= 1 && meta.epoch <= 60 &&
              (meta.target_met || meta.threshold == meta.floor),
          std::format("the detector's file: epoch {}, threshold {} (target met: {})", meta.epoch,
                      meta.threshold, meta.target_met));
@@ -321,31 +333,56 @@ void check_pipeline(const fs::path& fixtures, const Json& cases, const fs::path&
                                "--project", project, "--out", to_utf8(scratch / "never.json")})),
                  "is a detector");
 
-  // ---- detect on the test images, scored against their labels
+  // ---- detect on the test images, scored against their labels: at the
+  // detector's own threshold, then at the floor, where it proposes far more
+  // that is not an object and the classifier has the most to remove.
+  const auto run_detect = [&](const std::string& label, const fs::path& out,
+                              const std::vector<std::string>& more)
+      -> std::optional<std::pair<DetectNumbers, DetectNumbers>> {
+    const auto began = Clock::now();
+    const Run done = run_mic(args(args({"detect", "--detector", detector, "--classifier",
+                                        to_utf8(classifier), "--project", project, "--split",
+                                        "test", "--out", to_utf8(out)},
+                                       more)));
+    if (!ran(label, done)) {
+      return std::nullopt;
+    }
+    const auto alone = numbers(done.out, "detector");
+    const auto both = numbers(done.out, "cascade");
+    if (!alone || !both) {
+      fail(label + ": no numbers for the detector and the cascade: " + trimmed(done.out));
+      return std::nullopt;
+    }
+    std::cout << std::format("{}: {:.1f} s\n"
+                             "  detector alone: {} of {} found, {:.2f} false alarms an image\n"
+                             "  cascade:        {} of {} found, {:.2f} false alarms an image\n",
+                             label, seconds(began), alone->found, alone->objects,
+                             alone->false_alarms, both->found, both->objects,
+                             both->false_alarms);
+    expect(both->objects == 18 && alone->objects == 18, label + ": the test images' 18 objects");
+    return std::pair{*alone, *both};
+  };
   const fs::path detections = scratch / "detections.json";
-  start = Clock::now();
-  const Run detected =
-      run_mic(args({"detect", "--detector", detector, "--classifier", to_utf8(classifier),
-                    "--project", project, "--split", "test", "--out", to_utf8(detections)}));
-  std::cout << std::format("detect: {:.1f} s\n", seconds(start));
-  if (!ran("detect", detected)) {
+  const auto own = run_detect("detect", detections, {});
+  const auto floor = run_detect("detect at the floor", scratch / "floor.json",
+                                {"--threshold", "0.05"});
+  if (!own || !floor) {
     return;
   }
-  const auto alone = numbers(detected.out, "detector");
-  const auto both = numbers(detected.out, "cascade");
-  if (!alone || !both) {
-    fail("detect does not report the detector's and the cascade's numbers: " +
-         trimmed(detected.out));
-    return;
-  }
-  std::cout << std::format("  detector alone: {} of {} found, {:.2f} false alarms an image\n"
-                           "  cascade:        {} of {} found, {:.2f} false alarms an image\n",
-                           alone->found, alone->objects, alone->false_alarms, both->found,
-                           both->objects, both->false_alarms);
-  expect(both->objects == 18 && alone->objects == 18, "detect: the test images' 18 objects");
-  expect(both->false_alarms < alone->false_alarms && both->false_alarms <= 3.0,
-         "detect: the classifier does not remove the detector's false alarms");
-  expect(both->found >= 12, std::format("detect: the cascade finds {} of 18", both->found));
+  const DetectNumbers* both = &own->second;
+  expect(own->second.false_alarms <= own->first.false_alarms,
+         "detect: the cascade has more false alarms than its detector");
+  const auto& [alone_low, both_low] = *floor;
+  expect(alone_low.found >= 14,
+         std::format("detect at the floor: the detector finds {} of 18", alone_low.found));
+  expect(both_low.found >= alone_low.found - 3,
+         std::format("detect at the floor: the classifier rejects {} of the {} objects the "
+                     "detector found",
+                     alone_low.found - both_low.found, alone_low.found));
+  expect(alone_low.false_alarms >= 1.0 && both_low.false_alarms <= 0.5 * alone_low.false_alarms,
+         std::format("detect at the floor: the classifier keeps {:.2f} of the detector's {:.2f} "
+                     "false alarms an image",
+                     both_low.false_alarms, alone_low.false_alarms));
 
   const Json written = Json::parse(read_text(detections));
   expect(written.at("detector").at("classes") == learn.at("classes") &&
@@ -353,7 +390,7 @@ void check_pipeline(const fs::path& fixtures, const Json& cases, const fs::path&
              written.at("detector").at("pixels") == 24,
          "detections.json: the detector");
   const std::set<std::string> tests(test_images.begin(), test_images.end());
-  std::int64_t accepted = 0;
+  std::int64_t chips_written = 0;
   for (const Json& chip : written.at("chips")) {
     const double x = chip.at("x").get<double>();
     const double y = chip.at("y").get<double>();
@@ -367,13 +404,15 @@ void check_pipeline(const fs::path& fixtures, const Json& cases, const fs::path&
         std::find(meta.classes.begin(), meta.classes.end(),
                   chip.at("class").get<std::string>()) != meta.classes.end();
     expect(fine, "detections.json: a chip " + chip.dump());
-    accepted += 1;
+    chips_written += 1;
   }
-  expect(accepted == both->found + static_cast<std::int64_t>(std::llround(
-                                       both->false_alarms * static_cast<double>(tests.size()))),
-         std::format("detections.json: {} chips, the cascade's finds and false alarms", accepted));
+  expect(chips_written ==
+             both->found + static_cast<std::int64_t>(std::llround(
+                               both->false_alarms * static_cast<double>(tests.size()))),
+         std::format("detections.json: {} chips, not the cascade's finds and false alarms",
+                     chips_written));
 
-  // ---- detect on image files, the rejected proposals kept
+  // ---- detect on image files, every proposal down to the floor, the rejected ones kept
   std::vector<std::string> files{"detect"};
   for (const std::string& path : test_images) {
     files.push_back(path);
@@ -381,7 +420,7 @@ void check_pipeline(const fs::path& fixtures, const Json& cases, const fs::path&
   const fs::path all = scratch / "all.json";
   const Run kept = run_mic(args(
       args(files, {"--detector", detector, "--classifier", checkpoint, "--gsd", "0.5",
-                   "--keep-rejected", "--out", to_utf8(all)})));
+                   "--threshold", "0.05", "--keep-rejected", "--out", to_utf8(all)})));
   if (ran("detect on image files with --keep-rejected", kept)) {
     const Json everything = Json::parse(read_text(all));
     std::int64_t rejected = 0;
