@@ -2707,6 +2707,13 @@ void check_weights(const Paths& paths) {
               contains(done.out,
                        "resnet18.pth (a trained checkpoint: all but its final layer)\n"),
           "<arch>.pth in ./weights: taken before torchvision's name, and read by what it holds");
+    // Named with --weights, a PyTorch file is read as it is too.
+    done = run_cli(
+        with({"train"}, with(resnet("weights_torch"), {"--weights", resnet_pth, "--dry-run"})));
+    check(done.code == 0 && !fs::exists(paths.dir("weights_torch")) &&
+              contains(done.out, "  pretrained weights: " + resnet_pth +
+                                     " (a PyTorch state dict)\n"),
+          "from a PyTorch file: the output names the file and what it is");
     check(train::published_weights("resnet50") ==
                   (std::vector<std::string>{"resnet50-11ad3fa6.pth", "resnet50-0676ba61.pth"}) &&
               train::published_weights("resnet34") ==
