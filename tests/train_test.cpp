@@ -58,6 +58,7 @@
 #include "util/path.h"
 #include "util/rng.h"
 
+#include <ATen/Parallel.h>
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -5133,14 +5134,11 @@ int main(int argc, char** argv) {
   }
   // The tiny network's arithmetic is too small to share among many threads:
   // on a dozen, a run takes several times as long as on two, all of it spent
-  // handing work between them. Two, unless the person running the test says
-  // otherwise. (LibTorch reads this at its first parallel step.)
+  // handing work between them. Two, unless the person running the test sets
+  // OMP_NUM_THREADS. (Set here, not in the environment: Linux's OpenMP reads
+  // that once, as LibTorch loads, before main.)
   if (std::getenv("OMP_NUM_THREADS") == nullptr) {
-#ifdef _WIN32
-    _putenv_s("OMP_NUM_THREADS", "2");
-#else
-    setenv("OMP_NUM_THREADS", "2", 0);
-#endif
+    at::set_num_threads(2);
   }
   try {
     return run(mic::util::to_path(argv[1]), std::vector<std::string>(argv + 2, argv + argc));

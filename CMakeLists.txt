@@ -300,6 +300,7 @@ if(MIC_BUILD_TESTS)
   # it continues.
   add_executable(mic_train_test tests/train_test.cpp)
   target_link_libraries(mic_train_test PRIVATE mic_cli mic_train mic_ckpt mic_data mic_kit
+                                               ${TORCH_LIBRARIES}
                                                nlohmann_json::nlohmann_json mic_warnings)
   add_test(NAME train COMMAND mic_train_test "${MIC_TEST_FIXTURES}")
 
