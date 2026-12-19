@@ -383,6 +383,12 @@ Json make_model_case(const fs::path& out, const ModelCase& c, std::uint64_t seed
     arguments.insert(arguments.end(), {"--input-size", "native"});
   }
   arguments.insert(arguments.end(), c.options.begin(), c.options.end());
+  // LibTorch's own threads: a pool of one per core spends more time waiting
+  // for itself than working on a network as small as tiny, and stalls when
+  // other programs share the machine (a full run took six minutes beside a
+  // few builds). One thread for tiny; a few for the real ResNets, which gain
+  // from them.
+  torch::set_num_threads(c.arch == "tiny" ? 1 : 4);
   const test::Run done = test::run_mic(arguments);
   if (done.code != 0) {
     fail(std::format("mic train of model case {} exited {}: {}", c.name, done.code,
