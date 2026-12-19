@@ -172,19 +172,34 @@ add_executable(mic src/apps/mic/main.cpp)
 target_link_libraries(mic PRIVATE mic_cli CLI11::CLI11 mic_warnings)
 
 # ---- tests --------------------------------------------------------------------
-#   python tests/make_fixtures.py build/test-fixtures          (once; needs h5py)
-#   python tests/make_model_fixtures.py build/test-fixtures    (once; needs the
-#                                                               trainer's environment)
 #   ctest --test-dir <build dir>
-# A person runs those two scripts: the fixture files are written by Python
-# because the real datasets and the reference answers are Python's. Nothing
-# here runs Python - not the build, not ctest, not mic. Every test is a C++
-# program.
+# The first test, make_fixtures, runs mic_make_fixtures: it writes every file
+# the other tests read, and what each must find there, into the fixture
+# directory (once per build of the program; later runs find them written).
+# Everything is C++: nothing here runs Python.
 option(MIC_BUILD_TESTS "Build mic's tests" ON)
 if(MIC_BUILD_TESTS)
   enable_testing()
-  set(MIC_TEST_FIXTURES "${CMAKE_CURRENT_SOURCE_DIR}/build/test-fixtures" CACHE PATH
-      "Directory written by tests/make_fixtures.py and tests/make_model_fixtures.py")
+  set(MIC_TEST_FIXTURES "${CMAKE_BINARY_DIR}/test-fixtures" CACHE PATH
+      "Directory mic_make_fixtures writes the test files into")
+
+  # tests/kit: writing the test files, and the plain-code answers the tests
+  # are checked against. It shares no code with mic but the HDF5 handles.
+  add_library(mic_kit STATIC
+    tests/kit/datasets.cpp
+    tests/kit/h5w.cpp
+    tests/kit/kit.cpp
+    tests/kit/lzf.cpp
+    tests/kit/snippets.cpp
+  )
+  target_include_directories(mic_kit PUBLIC src tests)
+  target_link_libraries(mic_kit PUBLIC mic_h5 nlohmann_json::nlohmann_json
+                                PRIVATE mic_warnings)
+
+  add_executable(mic_make_fixtures tests/make_fixtures.cpp)
+  target_link_libraries(mic_make_fixtures PRIVATE mic_kit mic_warnings)
+  add_test(NAME make_fixtures COMMAND mic_make_fixtures "${MIC_TEST_FIXTURES}")
+  set_tests_properties(make_fixtures PROPERTIES FIXTURES_SETUP test_data)
 
   add_executable(mic_loader_test tests/loader_test.cpp)
   target_link_libraries(mic_loader_test PRIVATE mic_data mic_warnings)
@@ -270,6 +285,9 @@ if(MIC_BUILD_TESTS)
                          PROPERTIES ENVIRONMENT_MODIFICATION
                          "PATH=path_list_prepend:${TORCH_INSTALL_PREFIX}/lib")
   endif()
+  set_tests_properties(loader metrics h5 checkpoint image detect engine fixtures evaluate
+                       infer optimize train search
+                       PROPERTIES FIXTURES_REQUIRED test_data)
 endif()
 
 # ---- running from the build tree -----------------------------------------------
