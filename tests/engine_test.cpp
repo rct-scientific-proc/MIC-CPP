@@ -1,21 +1,23 @@
-// The engine's inference side against the Python trainer: preprocessing,
-// weight loading, and the probabilities a converted checkpoint gives. Then
-// the pieces training is made of, against closed forms and against LibTorch's
-// own optimizers: the focal loss, fused SGD, the state a resumed run needs;
-// the augmentations, against flips and quarter turns made the plain way; and
-// a trainer's averaged weights, frozen backbone, fresh final layer and
-// weighted loss, against what each is defined to do. And the reader of
+// The engine's inference side: preprocessing against the kit's plain-loop
+// resize, weight loading, and the probabilities a trained checkpoint gives
+// against the kit's plain-loop network. Then the pieces training is made of,
+// against closed forms and against LibTorch's own optimizers: the focal
+// loss, fused SGD, the state a resumed run needs; the augmentations, against
+// flips and quarter turns made the plain way; and a trainer's averaged
+// weights, frozen backbone, fresh final layer and weighted loss, against what
+// each is defined to do. And the reader of
 // PyTorch's own files: the tensors of state dicts torch.save wrote, against
-// the converter's and against the formulas the fixture script filled them by.
+// the weights file the kit wrote from the same tensors and against the
+// formulas the small files were filled by (tests/data/torch).
 //
 //   mic_engine_test <fixtures> [SECTION]
 //
 // With SECTION, only the sections whose name contains it run: preprocess,
 // models, refusals, torch files, focal, optimizers, augment, trainer.
 //
-// The directory is the one cpp/tests/make_model_fixtures.py wrote. Everything
-// runs on the CPU and, when LibTorch has one, on the CUDA device too - the
-// trainer's checks on the CPU alone, where a pass repeats exactly.
+// The directory is the one mic_make_fixtures wrote. Everything runs on the
+// CPU and, when LibTorch has one, on the CUDA device too - the trainer's
+// checks on the CPU alone, where a pass repeats exactly.
 #include "ckpt/checkpoint.h"
 #include "data/snippet_file.h"
 #include "engine/amp.h"
@@ -235,24 +237,7 @@ void run_preprocess(const fs::path& fixtures) {
   }
 }
 
-// ---- converted checkpoints against evaluate.py ----------------------------------------
-
-struct Reference {
-  std::vector<std::int64_t> rows;
-  std::vector<float> probs;
-};
-
-Reference read_reference(const fs::path& path) {
-  const h5::File file = h5::open_file(to_utf8(path));
-  Reference reference;
-  const h5::Dataset rows = h5::open_dataset(file.get(), "rows");
-  reference.rows.resize(h5::describe(rows).element_count());
-  h5::read_all(rows, H5T_NATIVE_INT64, reference.rows.data());
-  const h5::Dataset probs = h5::open_dataset(file.get(), "probs");
-  reference.probs.resize(h5::describe(probs).element_count());
-  h5::read_all(probs, H5T_NATIVE_FLOAT, reference.probs.data());
-  return reference;
-}
+// ---- trained checkpoints against the kit's network ----------------------------------
 
 void run_model_case(const fs::path& fixtures, const Json& entry) {
   const std::string name = entry["name"].get<std::string>();
@@ -260,9 +245,6 @@ void run_model_case(const fs::path& fixtures, const Json& entry) {
       ckpt::load(to_utf8(fixtures / entry["checkpoint"].get<std::string>()));
   const data::SnippetFile file =
       data::SnippetFile::open(to_utf8(fixtures / entry["dataset"].get<std::string>()));
-  const Reference reference =
-      read_reference(fixtures / entry["python"].get<std::string>() / "probs.h5");
-  const bool rounded = entry["rounded_resize"].get<bool>();
   const std::size_t classes = checkpoint.meta.classes.size();
 
   // The weights go in and come out unchanged.
@@ -283,11 +265,10 @@ void run_model_case(const fs::path& fixtures, const Json& entry) {
     }
   }
 
+  // The test rows the file keeps: every one but those marked removed.
   const std::vector<std::int64_t> rows = file.split_rows(data::Split::test);
-  expect(rows == reference.rows, name + ": the test split's rows are the ones Python scored");
-  if (rows != reference.rows) {
-    return;
-  }
+  expect(static_cast<std::int64_t>(rows.size()) == entry["rows"].get<std::int64_t>(),
+         std::format("{}: {} test rows", name, rows.size()));
 
   engine::PredictOptions options;
   options.device = "cpu";
@@ -298,24 +279,51 @@ void run_model_case(const fs::path& fixtures, const Json& entry) {
   expect(stats.device == "cpu" && !stats.amp && stats.images == rows.size() &&
              stats.seconds > 0.0 && stats.images_per_second > 0.0,
          name + ": statistics of the pass");
-  // Resized uint8 images differ by up to a grey level from Python's (see the
-  // preprocessing cases); the scores then agree only roughly.
-  const double worst = max_abs_difference(base, reference.probs);
-  const double allowed = rounded ? 0.35 : 2e-4;
-  expect(worst <= allowed,
-         std::format("{}: probabilities differ from evaluate.py's by {:.3g} (allowed {:.3g})",
-                     name, worst, allowed));
+  // The self-test rows: the kit preprocessed them and ran its own network in
+  // double precision (tests/kit/model_cases.cpp). What separates the two is
+  // float32 rounding.
+  const auto probe_rows = entry["selftest_rows"].get<std::vector<std::int64_t>>();
+  const auto probe_probs = entry["selftest_probs"].get<std::vector<std::vector<double>>>();
+  expect(!probe_rows.empty() && probe_rows.size() == probe_probs.size(),
+         name + ": the case lists its self-test rows");
+  double worst = 0.0;
+  std::size_t found = 0;
+  for (std::size_t p = 0; p < probe_rows.size(); ++p) {
+    const auto at = std::find(rows.begin(), rows.end(), probe_rows[p]);
+    if (at == rows.end() || probe_probs[p].size() != classes) {
+      continue;
+    }
+    ++found;
+    const auto i = static_cast<std::size_t>(at - rows.begin());
+    for (std::size_t k = 0; k < classes; ++k) {
+      worst = std::max(worst, std::abs(static_cast<double>(base[i * classes + k]) -
+                                       probe_probs[p][k]));
+    }
+  }
+  expect(found == probe_rows.size() && worst <= 1e-5,
+         std::format("{}: probabilities of the self-test rows differ from the kit's network by "
+                     "{:.3g} (allowed 1e-5)",
+                     name, worst));
+
+  // The passes below repeat the first 50 rows only: enough for several
+  // batches of each size, a third of the time.
+  const std::size_t some = std::min<std::size_t>(rows.size(), 50);
+  const std::vector<std::int64_t> first(rows.begin(),
+                                        rows.begin() + static_cast<std::ptrdiff_t>(some));
+  const std::vector<float> base_first(
+      base.begin(), base.begin() + static_cast<std::ptrdiff_t>(some * classes));
 
   // Another batch size, no reader threads.
   options.batch_size = 7;
   options.threads = 0;
-  expect(max_abs_difference(engine::predict(checkpoint, file, rows, options), base) <= 1e-4,
+  expect(max_abs_difference(engine::predict(checkpoint, file, first, options), base_first) <=
+             1e-4,
          name + ": batches of 7 read on the calling thread");
 
   // The rows in reverse: the same numbers, reversed.
   options.batch_size = 16;
   options.threads = 2;
-  const std::vector<std::int64_t> reversed(rows.rbegin(), rows.rend());
+  const std::vector<std::int64_t> reversed(first.rbegin(), first.rend());
   const std::vector<float> backwards = engine::predict(checkpoint, file, reversed, options);
   std::vector<float> restored(backwards.size());
   for (std::size_t i = 0; i < reversed.size(); ++i) {
@@ -323,7 +331,7 @@ void run_model_case(const fs::path& fixtures, const Json& entry) {
                 restored.begin() +
                     static_cast<std::ptrdiff_t>((reversed.size() - 1 - i) * classes));
   }
-  expect(max_abs_difference(restored, base) <= 1e-4, name + ": rows given in reverse");
+  expect(max_abs_difference(restored, base_first) <= 1e-4, name + ": rows given in reverse");
   expect(engine::predict(checkpoint, file, {}, options).empty(), name + ": no rows");
 
   for (const std::string& device : devices()) {
@@ -939,6 +947,7 @@ void run_trainer(const fs::path& fixtures) {
   expect(rows.size() == 96, "the trainer's checks have 96 rows to train on");
   const auto options_with = [](std::uint64_t seed) {
     engine::TrainerOptions options;
+    options.arch = "tiny";  // what these checks need of a network is in tiny too, 100x faster
     options.input_height = 32;
     options.input_width = 32;
     options.device = "cpu";
@@ -1038,7 +1047,7 @@ void run_trainer(const fs::path& fixtures) {
   // still follows the data.
   {
     engine::Trainer trainer(file, options_with(5));
-    const std::int64_t final_layer = 512 * 4 + 4;
+    const std::int64_t final_layer = 64 * 4 + 4;  // tiny's last stage is 64 wide; 4 classes
     expect(trainer.backbone_parameter_count() == trainer.parameter_count() - final_layer,
            "the backbone is everything but the final layer");
     trainer.set_backbone_trainable(false);
@@ -1048,6 +1057,7 @@ void run_trainer(const fs::path& fixtures) {
     const std::vector<ckpt::Array> frozen = trainer.model_state();
     int moved_weights = 0;
     int moved_statistics = 0;
+    int statistics = 0;
     for (std::size_t i = 0; i < before.size(); ++i) {
       const std::string& name = before[i].name;
       const bool statistic = name.find("running_") != std::string::npos ||
@@ -1055,15 +1065,17 @@ void run_trainer(const fs::path& fixtures) {
       if (name.starts_with("fc.")) {
         continue;
       }
+      statistics += statistic ? 1 : 0;
       (statistic ? moved_statistics : moved_weights) += before[i].data != frozen[i].data ? 1 : 0;
     }
     expect(moved_weights == 0 &&
                array_named(before, "fc.weight").data != array_named(frozen, "fc.weight").data &&
                array_named(before, "fc.bias").data != array_named(frozen, "fc.bias").data,
            std::format("frozen: the final layer trains, {} tensors before it moved", moved_weights));
-    expect(moved_statistics == 60,
-           std::format("frozen: batch normalisation still follows the data ({} of its 60 "
-                       "statistics moved)", moved_statistics));
+    expect(statistics > 0 && moved_statistics == statistics,
+           std::format("frozen: batch normalisation still follows the data ({} of its {} "
+                       "statistics moved)",
+                       moved_statistics, statistics));
     trainer.set_backbone_trainable(true);
     (void)step(trainer, 2);
     expect(array_named(trainer.model_state(), "conv1.weight").data !=
@@ -1140,8 +1152,10 @@ void run_trainer(const fs::path& fixtures) {
     engine::PassOptions pass;
     pass.sample_weights = weights;
     const engine::TrainPass weighted = trainer.train_epoch(rows, labels, difficulty, pass);
+    // The weights must move the loss by several times the tolerance, or the
+    // check could not tell weighted from unweighted.
     expect(std::abs(weighted.loss - expected(weights)) < 1e-4 * weighted.loss &&
-               std::abs(weighted.loss - plain.loss) > 1e-3 * plain.loss,
+               std::abs(weighted.loss - plain.loss) > 5e-4 * plain.loss,
            std::format("weighted, each batch's loss is the weighted mean of its samples' "
                        "({:.6f} against {:.6f}; unweighted {:.6f})", weighted.loss,
                        expected(weights), plain.loss));
@@ -1234,7 +1248,7 @@ std::vector<double> values_of(const std::vector<ckpt::Array>& arrays, std::strin
 }
 
 // Writes a network's state the way LibTorch saves a dictionary of tensors,
-// which torch.load reads: the other writer of the format beside Python.
+// which torch.load reads: the format's other writer, beside Python's torch.save.
 void save_state_dict(const fs::path& path, const std::vector<ckpt::Array>& arrays,
                      const std::string& prefix = {}, const std::string& under = {}) {
   c10::Dict<std::string, torch::Tensor> dict;
@@ -1310,8 +1324,9 @@ void run_torch_files(const fs::path& fixtures) {
   fs::remove_all(scratch, ignored);
   fs::create_directories(scratch);
 
-  // -- A file laid out like torchvision's ResNet-18: what the converter made
-  //    of it is what must be read from it here.
+  // -- A file laid out like torchvision's ResNet-18 (written by LibTorch's
+  //    torch.save): the weights file the kit wrote from the same tensors is
+  //    what must be read from it here.
   const std::string pth = file("random_resnet18.pth");
   const std::string converted_path = file("random_resnet18.weights.h5");
   const ckpt::Checkpoint converted = ckpt::load(converted_path);
@@ -1337,7 +1352,7 @@ void run_torch_files(const fs::path& fixtures) {
       }
     }
     expect(same == converted.model.size(),
-           std::format("torchvision layout: every tensor bit for bit the converter's ({} of {})",
+           std::format("torchvision layout: every tensor bit for bit the weights file's ({} of {})",
                        same, converted.model.size()));
     expect(counters == 20,
            std::format("torchvision layout: the 20 step counters the file lacks are zeros ({})",

@@ -785,10 +785,14 @@ ckpt::Checkpoint read_torch_weights(const std::string& path) {
         "are not all in it ({} tensors: {})",
         path, names.size(), shown));
   }
+  // By the blocks of the first stage, and the stem's width for tiny (8; the
+  // others have 64). A state dict that is none of these is taken for a
+  // ResNet-18, and check_fit says what does not fit.
+  const bool narrow = first->shape[0] == 8 && !names.contains("layer1.1.conv1.weight");
   const Arch arch = names.contains("layer1.0.conv3.weight")   ? Arch::resnet50
                     : names.contains("layer1.2.conv1.weight") ? Arch::resnet34
-                    : names.contains("layer1.1.conv1.weight") ? Arch::resnet18
-                                                              : Arch::tiny;
+                    : narrow                                  ? Arch::tiny
+                                                              : Arch::resnet18;
   weights.meta.arch = std::string(arch_name(arch));
   weights.meta.outputs = last->shape[0];
   weights.meta.in_channels = static_cast<int>(first->shape[1]);
