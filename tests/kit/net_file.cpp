@@ -163,10 +163,14 @@ Map conv(const Map& in, const Tensor& kernel, std::int64_t stride, std::int64_t 
 }
 
 void batch_norm(Map& map, const NetFile& net, const std::string& prefix, bool relu) {
-  const Tensor& gamma = weight(net, prefix + ".weight");
-  const Tensor& beta = weight(net, prefix + ".bias");
-  const Tensor& mean = weight(net, prefix + ".running_mean");
-  const Tensor& var = weight(net, prefix + ".running_var");
+  // The names in locals: GCC 13 takes a reference returned for a temporary
+  // argument for one that dangles.
+  const std::string names[] = {prefix + ".weight", prefix + ".bias", prefix + ".running_mean",
+                               prefix + ".running_var"};
+  const Tensor& gamma = weight(net, names[0]);
+  const Tensor& beta = weight(net, names[1]);
+  const Tensor& mean = weight(net, names[2]);
+  const Tensor& var = weight(net, names[3]);
   for (std::int64_t k = 0; k < map.c; ++k) {
     const auto i = static_cast<std::size_t>(k);
     const double scale = gamma.values[i] / std::sqrt(var.values[i] + 1e-5);
@@ -313,8 +317,9 @@ Tensor forward(const NetFile& net, const Tensor& input) {
   const std::int64_t channels = input.shape[1];
   const std::int64_t height = input.shape[2];
   const std::int64_t width = input.shape[3];
-  const Tensor& fc_weight = weight(net, "fc.weight");
-  const Tensor& fc_bias = weight(net, "fc.bias");
+  const std::string fc_names[] = {"fc.weight", "fc.bias"};  // see batch_norm
+  const Tensor& fc_weight = weight(net, fc_names[0]);
+  const Tensor& fc_bias = weight(net, fc_names[1]);
   const std::int64_t outputs = fc_weight.shape[0];
   Tensor logits{{n, outputs}, {}, false};
   for (std::int64_t image = 0; image < n; ++image) {
