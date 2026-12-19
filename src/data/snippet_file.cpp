@@ -44,6 +44,8 @@ struct SnippetSource {
 namespace {
 
 constexpr std::size_t kMiB = std::size_t{1} << 20;
+// The most memory the decompressed chunks of a file's images are given.
+constexpr std::size_t kLargestCache = 1024 * kMiB;
 
 // IEEE half precision to single, exactly.
 float half_to_float(std::uint16_t half) noexcept {
@@ -259,10 +261,9 @@ SnippetFile SnippetFile::open(const std::string& path, const OpenOptions& option
         chunks_per_image *= static_cast<std::size_t>((info.shape[axis] + info.chunk[axis] - 1) /
                                                      info.chunk[axis]);
       }
-      const std::size_t cache = std::clamp(
-          std::max<std::size_t>(4, 2 * chunks_per_image) * chunk_bytes, 8 * kMiB, 256 * kMiB);
+      const std::size_t cache = image_cache_bytes(chunk_bytes, chunks_per_image);
       images.reset();
-      source->images = h5::open_dataset(file, "images", cache);
+      source->images = h5::open_dataset(file, "images", cache, cache / chunk_bytes);
     } else {
       source->images = std::move(images);
     }
@@ -488,6 +489,16 @@ void ImageReader::read(std::span<const std::int64_t> rows, std::span<std::byte> 
     }
     done += run;
   }
+}
+
+std::size_t image_cache_bytes(std::size_t chunk_bytes, std::size_t chunks_per_image) {
+  const std::size_t twice = std::clamp(
+      std::max<std::size_t>(4, 2 * chunks_per_image) * chunk_bytes, 8 * kMiB, 256 * kMiB);
+  // h5py's chunks of 100,000 images of 224 pixels are 3125 images in 1536
+  // pieces, 470 MB: in 256 MiB a pass 55 images at a time decompressed
+  // every one of them 57 times.
+  const std::size_t once = (chunks_per_image + chunks_per_image / 16 + 1) * chunk_bytes;
+  return twice >= once ? twice : std::min(once, kLargestCache);
 }
 
 std::string storage_warning(const SnippetFile& file) {

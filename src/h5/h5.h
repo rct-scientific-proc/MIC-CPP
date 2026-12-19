@@ -140,10 +140,11 @@ using PropertyList = Handle<PropertyListCloser>;
 // path is UTF-8. flags is H5F_ACC_RDONLY or H5F_ACC_RDWR.
 File open_file(const std::string& path, unsigned flags = H5F_ACC_RDONLY);
 Dataset open_dataset(hid_t location, const std::string& name);
-// The same, with room for chunk_cache_bytes of decompressed chunks. HDF5's
-// default holds one megabyte: a larger chunk is then decompressed again on
-// every read that touches it.
-Dataset open_dataset(hid_t location, const std::string& name, std::size_t chunk_cache_bytes);
+// The same, with room for chunk_cache_bytes of decompressed chunks, which
+// are `chunks` chunks or fewer. HDF5's default holds one megabyte: a larger
+// chunk is then decompressed again on every read that touches it.
+Dataset open_dataset(hid_t location, const std::string& name, std::size_t chunk_cache_bytes,
+                     std::size_t chunks = 0);
 
 bool link_exists(hid_t location, const std::string& name);
 bool is_dataset(hid_t location, const std::string& name);

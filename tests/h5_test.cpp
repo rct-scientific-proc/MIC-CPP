@@ -631,6 +631,28 @@ void test_copies(const fs::path& fixtures, const fs::path& scratch) {
 
 }  // namespace
 
+// The room the decompressed chunks of a file's images get: enough for every
+// chunk one image lies in, or a pass through the file decompresses them
+// over and over.
+void test_cache_rule() {
+  constexpr std::size_t kMiB = std::size_t{1} << 20;
+  const auto rule = mic::data::image_cache_bytes;
+  check(rule(3072, 1) == 8 * kMiB, "cache: small chunks get 8 MiB");
+  // h5py's (3750, 4, 4, 1) for 60,000 images of 32 x 32 x 3: twice over.
+  check(rule(60000, 192) == 2 * 192 * 60000, "cache: twice the chunks of one image");
+  check(rule(8 * kMiB, 1) == 32 * kMiB, "cache: four chunks at least");
+  check(rule(kMiB, 100) == 200 * kMiB, "cache: twice over up to 256 MiB");
+  check(rule(kMiB, 128) == 256 * kMiB, "cache: twice over at 256 MiB");
+  check(rule(kMiB, 200) == 256 * kMiB, "cache: 256 MiB while that holds them once over");
+  // h5py's (3125, 7, 14, 1) for 100,000 images of 224 x 224 x 3: 1536 chunks
+  // of 306,250 bytes do not fit 256 MiB, and get their room once over.
+  const std::size_t once = rule(306250, 1536);
+  check(once >= 1536 * std::size_t{306250} && once < 1700 * std::size_t{306250},
+         std::format("cache: the chunks of one image once over and a little ({} MiB)",
+                     once / kMiB));
+  check(rule(kMiB, 5000) == 1024 * kMiB, "cache: never more than 1 GiB");
+}
+
 int main(int argc, char** argv) {
   if (argc != 2) {
     std::cerr << "usage: mic_h5_test FIXTURE_DIR\n";
@@ -646,6 +668,7 @@ int main(int argc, char** argv) {
     test_lzf_files(fixtures, scratch);
     test_pieces(scratch);
     test_copies(fixtures, scratch);
+    test_cache_rule();
   } catch (const std::exception& error) {
     std::cout << "FAIL stopped by: " << error.what() << '\n';
     ++failures;

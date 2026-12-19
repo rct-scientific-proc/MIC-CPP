@@ -276,11 +276,12 @@ Dataset open_dataset(hid_t location, const std::string& name) {
   return dataset;
 }
 
-Dataset open_dataset(hid_t location, const std::string& name, std::size_t chunk_cache_bytes) {
+Dataset open_dataset(hid_t location, const std::string& name, std::size_t chunk_cache_bytes,
+                     std::size_t chunks) {
   // Chunks are found in the cache by a hash of their position, and two that
   // share a slot evict each other: far more slots than chunks keeps a cache
   // that has the room from thrashing. The default is 521.
-  constexpr std::size_t slots = 20011;
+  const std::size_t slots = std::max<std::size_t>(20011, 16 * chunks + 1);
   const PropertyList access(H5Pcreate(H5P_DATASET_ACCESS));
   if (!access || H5Pset_chunk_cache(access.get(), slots, chunk_cache_bytes,
                                     H5D_CHUNK_CACHE_W0_DEFAULT) < 0) {

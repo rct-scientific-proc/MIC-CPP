@@ -174,6 +174,17 @@ Images are read one of two ways, chosen per file:
 first (next section). `mic validate` names it when a file stores compressed
 chunks of several images each, the layout that makes shuffled reads crawl.
 
+h5py's default chunks cut the images themselves into pieces: 100,000 images
+of 224 x 224 x 3 become chunks of 3125 images by 7 x 14 pixels of one band,
+and one image lies in 1536 of them, 470 MB once decompressed. `mic` keeps the
+decompressed chunks of one such run of images in memory, up to 1 GiB, so that
+a pass through the file decompresses each chunk once: on 6250 of those images
+`mic validate --checksum` takes 6 s and `mic optimize-h5` 6 s (they took 193 s
+and 18 s when the chunks were given 256 MiB and every read decompressed them
+all again). A file whose images lie in more than 1 GiB of chunks is still
+read that slowly; converting it in Python, a run of images at a time, is the
+way out.
+
 LZF is h5py's own compressor: it ships inside h5py, not with HDF5, so an HDF5
 library by itself cannot read a file written with `compression="lzf"`. `mic`
 carries a decoder for the format, registered with HDF5 as a read-only filter

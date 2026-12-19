@@ -175,6 +175,15 @@ class SnippetFile {
 // chunks of several images each); empty when there is nothing to warn about.
 std::string storage_warning(const SnippetFile& file);
 
+// The memory the decompressed chunks of a file's images are given, for
+// chunks of chunk_bytes of which one image lies in chunks_per_image. Twice
+// the chunks of one image (four chunks at least), between 8 and 256 MiB.
+// Where that is less than those chunks once over, they get their room once
+// over and a sixteenth more, up to 1 GiB: with less, every read would
+// decompress all of them again, however few images it asked for, and with
+// it a pass from the first image to the last decompresses each chunk once.
+std::size_t image_cache_bytes(std::size_t chunk_bytes, std::size_t chunks_per_image);
+
 // A hash of one stored image, and the way row hashes combine into a checksum
 // that does not depend on the order rows were read in:
 //   image_hash = sum(b[i]) + 0x9E3779B97F4A7C15 * sum(b[i] * (i + 1))
