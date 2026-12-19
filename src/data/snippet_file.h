@@ -67,10 +67,15 @@ struct SplitCounts {
 struct Storage {
   // Contiguous, unfiltered and little-endian: each image is one read at a
   // known offset, with no HDF5 call and no lock, from any number of threads.
-  // Anything else goes through the HDF5 library, one thread at a time.
   bool direct = false;
   std::uint64_t offset = 0;            // of row 0, when direct
   std::string why_not_direct;          // empty when direct
+  // One image to a chunk, little-endian, behind filters mic undoes itself
+  // (gzip, LZF, shuffle, or none): each image is one read of its chunk and
+  // one decompression on the thread that asked, again with no HDF5 call and
+  // no lock. Anything that is neither this nor direct goes through the HDF5
+  // library, one thread at a time.
+  bool direct_chunks = false;
   std::string layout;                  // "contiguous", "chunked (1, 64, 64, 3) +gzip", ...
   std::int64_t images_per_chunk = 0;   // 0 unless chunked
   bool compressed = false;
@@ -97,14 +102,28 @@ class ImageReader {
   // become one read.
   void read(std::span<const std::int64_t> rows, std::span<std::byte> out);
 
+  // How many images this reader has had from the HDF5 library, under its
+  // lock. A file read direct or by its chunks asks the library only for a
+  // chunk that was never written or that does not decode, which the library
+  // then fills in or refuses in its own words.
+  [[nodiscard]] std::uint64_t library_rows() const noexcept { return library_rows_; }
+
  private:
   friend class SnippetFile;
 
+  // The image of one row from its chunk. False when the library must be
+  // asked instead.
+  bool read_chunk(std::int64_t row, std::span<std::byte> out);
+
   std::shared_ptr<detail::SnippetSource> source_;
-  PositionalFile file_;  // open only for direct reads
+  PositionalFile file_;  // open for direct reads and for reads by chunk
   std::uint64_t offset_ = 0;
   std::size_t bytes_per_image_ = 0;
   std::int64_t row_count_ = 0;
+  bool by_chunk_ = false;
+  std::vector<std::byte> work_;   // a stored chunk, then scratch
+  std::vector<std::byte> spare_;  // scratch
+  std::uint64_t library_rows_ = 0;
 };
 
 class SnippetFile {

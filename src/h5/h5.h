@@ -172,6 +172,7 @@ struct DatasetInfo {
   Layout layout = Layout::unknown;
   std::vector<hsize_t> chunk;        // empty unless chunked
   std::vector<std::string> filters;  // "gzip", "shuffle", "lzf", ...
+  std::vector<H5Z_filter_t> filter_ids;  // the same filters by number
   // The filters among them that this build of HDF5 cannot run. A dataset
   // with any cannot be read.
   std::vector<std::string> unavailable_filters;
@@ -196,6 +197,40 @@ DatasetInfo describe(const Dataset& dataset);
 std::string shape_text(const std::vector<hsize_t>& shape);
 // "contiguous", "chunked (1, 32, 32, 3) +gzip +shuffle": layout and filters.
 std::string layout_text(const DatasetInfo& info);
+
+// ---- chunks decoded without the library ------------------------------------------
+// The library runs a chunk's filters inside its one lock, so however many
+// threads read a compressed dataset, one of them decompresses at a time.
+// These are the filters mic undoes itself: no call into HDF5, so any thread
+// may, without the lock.
+enum class ChunkStage : std::uint8_t { shuffle, gzip, lzf };
+
+// A dataset's filter pipeline as stages, in the order they were applied on
+// writing. Nothing when the pipeline holds another filter (a checksum, a
+// compressor mic has no decoder for), more than one compressor, or more
+// stages than a chunk's mask has bits.
+std::optional<std::vector<ChunkStage>> chunk_stages(const DatasetInfo& info);
+
+// Where one chunk lies in the file.
+struct ChunkPlace {
+  std::uint64_t offset = 0;
+  // As stored. 0: the chunk was never written, and reads as the fill value.
+  std::uint32_t bytes = 0;
+  std::uint32_t skipped = 0;  // bit i: stage i was not applied to this chunk
+};
+
+// The place of every chunk of a dataset whose chunks are single rows - a
+// chunk shape of 1 by the rest of the dataset's shape - one entry per row.
+std::vector<ChunkPlace> row_chunks(const Dataset& dataset, hsize_t rows);
+
+// Turns a stored chunk back into its elements. `work` holds the chunk's
+// `stored` bytes at its front; it and `spare` are scratch of at least
+// out.size() bytes each. False when the bytes are not out.size() bytes of
+// elements put through the stages - a damaged chunk, whose error the
+// library words when asked for the same chunk.
+bool decode_chunk(std::span<const ChunkStage> stages, std::uint32_t skipped,
+                  std::size_t element_size, std::span<std::byte> work, std::size_t stored,
+                  std::span<std::byte> spare, std::span<std::byte> out) noexcept;
 
 // ---- reading ------------------------------------------------------------------
 

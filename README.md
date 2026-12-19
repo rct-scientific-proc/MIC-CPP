@@ -163,16 +163,29 @@ errors the same way, with the offending row added where there is one. Two
 checks are stricter: float images holding NaN or infinity are refused, and so
 is a file whose images use a filter `mic` does not have (Blosc, say).
 
-Images are read one of two ways, chosen per file:
+Images are read one of three ways, chosen per file:
 
 | Images dataset | How it is read |
 |---|---|
 | Contiguous, uncompressed, little-endian: what `mic optimize-h5`, `optimize_h5.py` and `tests/make_real_h5.py` write | Straight from the file at the dataset's byte offset, with no HDF5 call and no lock. Every reader thread has its own file handle. |
-| Chunked, compressed (gzip, LZF), or big-endian | Through the HDF5 library, one thread at a time: the library is not thread-safe, so a process-wide mutex guards it. |
+| One image to a chunk, little-endian, with gzip, LZF, shuffle or no filter: what `mic optimize-h5 --compression gzip` writes | Each reader thread takes an image's chunk from the file and decompresses it itself, again with no HDF5 call and no lock, so the threads decompress side by side. |
+| Anything else: several images to a chunk, an image cut into chunks, a checksum filter, big-endian values | Through the HDF5 library, one thread at a time: the library is not thread-safe, so a process-wide mutex guards it. |
 
-`mic optimize-h5 in.h5 out.h5` turns any file of the second kind into the
-first (next section). `mic validate` names it when a file stores compressed
-chunks of several images each, the layout that makes shuffled reads crawl.
+`mic optimize-h5 in.h5 out.h5` turns any file into the first kind (next
+section). `mic validate` says which of the three a file is, and names it when
+a file stores compressed chunks of several images each, the layout that makes
+shuffled reads crawl.
+
+The second kind is as fast as the cores it is given. 6250 gzip images of
+224 x 224 x 3, on a desktop SSD:
+
+| `mic readbench`, images per second | 1 thread | 2 threads | 4 threads | 8 threads |
+|---|---|---|---|---|
+| Chunks decoded by the reader threads | 4,200 | 8,100 | 15,300 | 27,300 |
+| `--hdf5` (the locked path, and how these files were read before) | 4,000 | 3,900 | 3,900 | 3,900 |
+
+A chunk that was never written, or that does not decompress, is asked of the
+library, which fills the first in and refuses the second in its own words.
 
 h5py's default chunks cut the images themselves into pieces: 100,000 images
 of 224 x 224 x 3 become chunks of 3125 images by 7 x 14 pixels of one band,
@@ -227,7 +240,7 @@ little-endian, so that each image is one read at a known offset.
 | Option | What it does |
 |---|---|
 | `--resize N` | Images become N x N: bilinear with antialiasing, on the GPU when there is one (`--device`). The pixel type is kept; integer imagery is rounded back to whole levels. Worth it when the stored images are larger than the size trained at; when they are smaller the file grows by the square of the factor, and `mic` says so before it starts. |
-| `--compression gzip`, `--gzip-level 0-9` | One compressed chunk per image instead of contiguous images: smaller on disk, read through HDF5 one thread at a time. |
+| `--compression gzip`, `--gzip-level 0-9` | One compressed chunk per image instead of contiguous images: smaller on disk, and each image is decompressed by the thread that reads it. |
 | `--drop-removed` | Leaves out the rows flagged in the `removed` dataset (curation) and the dataset itself. |
 | `--sort-split` | Groups the rows by split - train, validate, test - keeping the order within each. Every row gets a new number, so do it before training, not between runs that refer to rows. |
 | `--batch-size N` | The most images per step (1024). Fewer are taken when that many would need more than about a gigabyte. |
@@ -1143,7 +1156,7 @@ pass whatever `mic` did.
 
 | Test | What it checks |
 |---|---|
-| `h5` | The HDF5 layer. LZF: hand-made streams in every form the format has, sixty buffers through a compressor written in the test and back, malformed streams, the kit's LZF files read against its checksums, and files with a damaged chunk, which must fail with an error. Datasets written in pieces, and rows, attributes and whole objects carried between files for every element type; an attribute stored as an array where one value is expected, refused. |
+| `h5` | The HDF5 layer. LZF: hand-made streams in every form the format has, sixty buffers through a compressor written in the test and back, malformed streams, the kit's LZF files read against its checksums, and files with a damaged chunk, which must fail with an error. The chunks `mic` decodes itself: shuffle and LZF on buffers built in the test, whole and with stages left out, and what is not a chunk refused; then files of one image to a chunk under gzip, shuffle and no filter in four pixel types, read by their chunks with no image through the library, the same through it, and on four threads at once; a checksum filter, several images to a chunk and big-endian values left to the library; a damaged chunk refused in the library's words with the rows around it intact; a chunk never written read as the fill value. The room a file's decompressed chunks get, by the rule. Datasets written in pieces, and rows, attributes and whole objects carried between files for every element type; an attribute stored as an array where one value is expected, refused. |
 | `loader` | Every batch byte for byte against a plain read, an epoch abandoned at each of its batches, a read error on a worker thread, destruction mid-epoch, caller-supplied buffers. |
 | `metrics` | Threshold sweep, per-class thresholds, recall aggregates, specificity, ROC area, calibration and confidence weights on the 55 cases: every decision exactly, every fraction to a few units in the last place. |
 | `checkpoint` | The five checkpoints `mic train` wrote, read against the kit's own reading of them: the metadata, every tensor, the parameter count. Files written and read back, every malformed file refused with its message, run-directory lookup, the converter named for a run that holds only a PyTorch file. |

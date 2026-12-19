@@ -8,12 +8,17 @@
 // has only two kinds of item) round-trips buffers through the decoder. The
 // LZF files the kit wrote (with h5py's filter, compressed by tests/kit/lzf.h)
 // are read back whole against the checksums the kit computed from the arrays
-// it wrote, then with their chunks damaged, which must fail cleanly. Files
-// written here go to DIR/h5_test_scratch.
+// it wrote, then with their chunks damaged, which must fail cleanly. The
+// chunks mic decodes itself, off the library's lock: the stages on buffers
+// built here, then files of one image to a chunk under every filter, read by
+// their chunks and through the library, on four threads at once, with a
+// chunk damaged and with one never written. Files written here go to
+// DIR/h5_test_scratch.
 #include "h5_support.h"
 
 #include "data/snippet_file.h"
 #include "h5/h5.h"
+#include "kit/snippets.h"
 #include "util/path.h"
 
 #include <nlohmann/json.hpp>
@@ -34,6 +39,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -41,6 +47,7 @@ namespace {
 
 namespace fs = std::filesystem;
 namespace h5 = mic::h5;
+namespace kit = mic::kit;
 using Json = nlohmann::json;
 using mic::test::attribute_content;
 using mic::test::Bytes;
@@ -405,6 +412,398 @@ void test_lzf_files(const fs::path& fixtures, const fs::path& scratch) {
   }
 }
 
+// ---- chunks read without the library ----------------------------------------------
+
+std::span<std::byte> as_bytes(Bytes& bytes) {
+  return {reinterpret_cast<std::byte*>(bytes.data()), bytes.size()};
+}
+
+// HDF5's shuffle, by its definition: byte b of every element, for each b in turn.
+Bytes shuffled(const Bytes& data, std::size_t width) {
+  const std::size_t count = data.size() / width;
+  Bytes out(data.size());
+  for (std::size_t i = 0; i < count; ++i) {
+    for (std::size_t b = 0; b < width; ++b) {
+      out[b * count + i] = data[i * width + b];
+    }
+  }
+  return out;
+}
+
+struct Unpacked {
+  bool ok = false;
+  Bytes data;
+};
+
+// decode_chunk on a stored chunk, in buffers of the least size it asks for.
+Unpacked unpack(const std::vector<h5::ChunkStage>& stages, std::uint32_t skipped,
+                std::size_t width, const Bytes& stored, std::size_t size) {
+  Bytes work(std::max(stored.size(), size));
+  std::copy(stored.begin(), stored.end(), work.begin());
+  Bytes spare(size);
+  Unpacked out;
+  out.data.resize(size);
+  out.ok = h5::decode_chunk(stages, skipped, width, as_bytes(work), stored.size(),
+                            as_bytes(spare), as_bytes(out.data));
+  return out;
+}
+
+void test_chunk_stages() {
+  using Stage = h5::ChunkStage;
+  const auto stages_of = [](std::vector<H5Z_filter_t> ids) {
+    h5::DatasetInfo info;
+    info.filter_ids = std::move(ids);
+    return h5::chunk_stages(info);
+  };
+  check(stages_of({}) == std::vector<Stage>{}, "stages: no filter is no stage");
+  check(stages_of({H5Z_FILTER_SHUFFLE, H5Z_FILTER_DEFLATE}) ==
+            std::vector<Stage>{Stage::shuffle, Stage::gzip},
+        "stages: shuffle then gzip");
+  check(stages_of({H5Z_FILTER_SHUFFLE, h5::kLzfFilter}) ==
+            std::vector<Stage>{Stage::shuffle, Stage::lzf},
+        "stages: shuffle then LZF");
+  check(!stages_of({H5Z_FILTER_DEFLATE, h5::kLzfFilter}), "stages: two compressors are refused");
+  check(!stages_of({H5Z_FILTER_DEFLATE, H5Z_FILTER_FLETCHER32}),
+        "stages: a checksum is the library's to verify");
+  check(!stages_of({H5Z_FILTER_SCALEOFFSET}), "stages: a filter mic cannot undo");
+  check(!stages_of(std::vector<H5Z_filter_t>(33, H5Z_FILTER_SHUFFLE)),
+        "stages: more stages than a chunk's mask has bits");
+
+  std::mt19937 engine(11);
+  bool all = true;
+  for (const std::size_t width : {1U, 2U, 4U, 8U}) {
+    for (const std::size_t count : {1U, 2U, 7U, 64U, 301U}) {
+      // Runs and ramps, which LZF shrinks, with noise among them.
+      Bytes data(width * count);
+      for (std::size_t i = 0; i < data.size(); ++i) {
+        data[i] = static_cast<unsigned char>(i % 23 == 0 ? engine() : (i / 9) * 3);
+      }
+      const Bytes mixed = shuffled(data, width);
+      const Bytes packed = compress(mixed);
+      const std::vector<Stage> stages = {Stage::shuffle, Stage::lzf};
+      // Every stage; LZF left out, as it is of a chunk it cannot shrink;
+      // shuffle left out; both.
+      all = all && unpack(stages, 0, width, packed, data.size()).data == data;
+      all = all && unpack(stages, 0b10, width, mixed, data.size()).data == data;
+      all = all && unpack(stages, 0b01, width, compress(data), data.size()).data == data;
+      all = all && unpack(stages, 0b11, width, data, data.size()).data == data;
+      all = all && unpack({Stage::shuffle}, 0, width, mixed, data.size()).data == data;
+      all = all && unpack({Stage::shuffle, Stage::shuffle, Stage::lzf}, 0, width,
+                          compress(shuffled(mixed, width)), data.size())
+                           .data == data;
+      all = all && unpack({}, 0, width, data, data.size()).data == data;
+      for (const Unpacked& got :
+           {unpack(stages, 0, width, packed, data.size()),
+            unpack(stages, 0b11, width, data, data.size())}) {
+        all = all && got.ok;
+      }
+      // What is not the chunk: a byte short, a byte long, a stream cut off,
+      // a stream of another chunk's length.
+      Bytes longer = data;
+      longer.push_back(0);
+      const Bytes shorter(data.begin(), data.end() - 1);
+      all = all && !unpack(stages, 0b11, width, longer, data.size()).ok;
+      all = all && !unpack(stages, 0b11, width, shorter, data.size()).ok;
+      all = all && !unpack({Stage::shuffle}, 0, width, shorter, data.size()).ok;
+      all = all && !unpack(stages, 0, width, compress(longer), data.size()).ok;
+      all = all && !unpack(stages, 0, width, compress(shorter), data.size()).ok;
+      all = all && !unpack(stages, 0, width, Bytes(packed.begin(), packed.end() - 1),
+                           data.size())
+                        .ok;
+      all = all && !unpack({Stage::gzip}, 0, width, data, data.size()).ok;
+    }
+  }
+  check(all, "chunks: 20 buffers through shuffle and LZF, whole and with stages left out");
+
+  // Buffers too small to work in are refused, not overrun.
+  Bytes work(64);
+  Bytes small(63);
+  Bytes out(64);
+  check(!h5::decode_chunk({}, 0, 1, as_bytes(work), 65, as_bytes(work), as_bytes(out)),
+        "chunks: more stored bytes than the buffer holds");
+  check(!h5::decode_chunk({}, 0, 1, as_bytes(small), 63, as_bytes(work), as_bytes(out)),
+        "chunks: a work buffer smaller than the image");
+  check(!h5::decode_chunk({}, 0, 1, as_bytes(work), 64, as_bytes(small), as_bytes(out)),
+        "chunks: a spare buffer smaller than the image");
+}
+
+// n snippets of h x w x c: flat images, noise, and ramps in turn, so that a
+// compressor shrinks some chunks well and others hardly or not at all.
+kit::Snippets chunk_snippets(std::size_t n, hsize_t h, hsize_t w, hsize_t c,
+                             const std::string& dtype, bool big_endian, std::mt19937& engine) {
+  kit::Snippets s;
+  s.images.dtype = dtype;
+  s.images.big_endian = big_endian;
+  s.images.shape = {n, h, w, c};
+  const std::size_t elements = h * w * c;
+  for (std::size_t row = 0; row < n; ++row) {
+    for (std::size_t e = 0; e < elements; ++e) {
+      const std::size_t value =
+          row % 3 == 0 ? 40 + row : row % 3 == 1 ? std::size_t{engine()} : e + row;
+      kit::append_element(s.images.bytes, dtype, static_cast<std::uint8_t>(value & 0xFF),
+                          static_cast<std::uint16_t>(row % 3 == 1 ? engine() % 257 : 0));
+    }
+    s.labels.push_back(0);
+    s.gt.push_back(1);
+    s.split.push_back(static_cast<std::uint8_t>(row % 3));
+  }
+  s.classes = {"thing", "hard_negative"};
+  return s;
+}
+
+// Every row on its own in a shuffled order, then all of them in one call.
+// False when an image is not the one the kit wrote.
+bool reads_back(mic::data::ImageReader& reader, const kit::Snippets& s, std::mt19937& engine) {
+  const std::size_t size = s.images.row_bytes();
+  const std::size_t n = s.images.rows();
+  std::vector<std::int64_t> order(n);
+  std::iota(order.begin(), order.end(), std::int64_t{0});
+  std::shuffle(order.begin(), order.end(), engine);
+  std::vector<std::byte> image(size);
+  bool same_bytes = true;
+  for (const std::int64_t row : order) {
+    reader.read(std::span<const std::int64_t>(&row, 1), image);
+    same_bytes = same_bytes &&
+                 std::memcmp(image.data(), s.images.bytes.data() + static_cast<std::size_t>(row) * size,
+                             size) == 0;
+  }
+  std::sort(order.begin(), order.end());
+  std::vector<std::byte> all(n * size);
+  reader.read(order, all);
+  return same_bytes && std::memcmp(all.data(), s.images.bytes.data(), all.size()) == 0;
+}
+
+void test_chunk_reads(const fs::path& fixtures, const fs::path& scratch) {
+  using mic::data::ImageReader;
+  using mic::data::OpenOptions;
+  using mic::data::SnippetFile;
+  namespace h5w = kit::h5w;
+  std::mt19937 engine(5);
+  constexpr std::size_t kRows = 24;
+  constexpr hsize_t kHeight = 7;
+  constexpr hsize_t kWidth = 9;
+
+  struct Case {
+    const char* name;
+    const char* dtype;
+    hsize_t channels;
+    std::vector<hsize_t> chunk;
+    int gzip;
+    bool shuffle;
+    bool fletcher32;
+    bool big_endian;
+    bool by_chunk;  // the readers take the chunks themselves
+  };
+  const std::vector<Case> cases = {
+      {"gzip_u8", "uint8", 3, {1, 7, 9, 3}, 4, false, false, false, true},
+      // Level 0 stores: every chunk is larger than its image.
+      {"stored_u8", "uint8", 1, {1, 7, 9, 1}, 0, false, false, false, true},
+      {"shuffle_gzip_u16", "uint16", 2, {1, 7, 9, 2}, 4, true, false, false, true},
+      {"shuffle_gzip_f32", "float32", 4, {1, 7, 9, 4}, 6, true, false, false, true},
+      {"gzip_f16", "float16", 3, {1, 7, 9, 3}, 1, false, false, false, true},
+      {"shuffle_u16", "uint16", 3, {1, 7, 9, 3}, -1, true, false, false, true},
+      {"plain_chunks_f32", "float32", 1, {1, 7, 9, 1}, -1, false, false, false, true},
+      // Left to the library: a checksum to verify, several images to a
+      // chunk, an image in several chunks, bytes to swap.
+      {"gzip_fletcher32_u8", "uint8", 3, {1, 7, 9, 3}, 4, false, true, false, false},
+      {"gzip_4_images_u8", "uint8", 3, {4, 7, 9, 3}, 4, false, false, false, false},
+      {"gzip_pieces_u8", "uint8", 3, {1, 4, 9, 3}, 4, false, false, false, false},
+      {"gzip_big_endian_u16", "uint16", 3, {1, 7, 9, 3}, 4, false, false, true, false},
+  };
+  for (const Case& c : cases) {
+    const kit::Snippets s = [&] {
+      kit::Snippets made =
+          chunk_snippets(kRows, kHeight, kWidth, c.channels, c.dtype, c.big_endian, engine);
+      made.layout.chunk = c.chunk;
+      made.layout.gzip = c.gzip;
+      made.layout.shuffle = c.shuffle;
+      made.layout.fletcher32 = c.fletcher32;
+      return made;
+    }();
+    const fs::path path = scratch / (std::string("chunks_") + c.name + ".h5");
+    kit::write_snippets(path, s);
+    const std::string label = std::string("chunks ") + c.name;
+
+    const SnippetFile file = SnippetFile::open(to_utf8(path));
+    check(file.storage().direct_chunks == c.by_chunk && !file.storage().direct,
+          label + (c.by_chunk ? ": read by its chunks" : ": left to the library"));
+    ImageReader reader = file.reader();
+    check(reads_back(reader, s, engine), label + ": the images the kit wrote");
+    check(reader.library_rows() == (c.by_chunk ? 0 : 2 * kRows),
+          std::format("{}: {} images came through the library", label, reader.library_rows()));
+
+    OpenOptions through_library;
+    through_library.force_hdf5 = true;
+    const SnippetFile forced = SnippetFile::open(to_utf8(path), through_library);
+    ImageReader forced_reader = forced.reader();
+    check(!forced.storage().direct_chunks && reads_back(forced_reader, s, engine) &&
+              forced_reader.library_rows() == 2 * kRows,
+          label + ": the same images through the library when asked");
+
+    if (std::string(c.name) == "shuffle_gzip_u16") {
+      // Readers on four threads at once, none of them in the library.
+      std::vector<int> good(4, 0);
+      std::vector<std::thread> threads;
+      for (std::size_t t = 0; t < good.size(); ++t) {
+        threads.emplace_back([&, t] {
+          try {
+            ImageReader mine = file.reader();
+            std::mt19937 order(static_cast<unsigned>(100 + t));
+            bool ok = true;
+            for (int pass = 0; pass < 20; ++pass) {
+              ok = ok && reads_back(mine, s, order);
+            }
+            good[t] = ok && mine.library_rows() == 0 ? 1 : 0;
+          } catch (const std::exception&) {
+            good[t] = 0;
+          }
+        });
+      }
+      for (std::thread& thread : threads) {
+        thread.join();
+      }
+      check(std::count(good.begin(), good.end(), 1) == 4,
+            label + ": four threads read it at once");
+    }
+  }
+
+  // The kit's LZF file of one image to a chunk: LZF left some of its chunks
+  // as they were, and those are read as they lie.
+  {
+    const std::string path = to_utf8(fixtures / "u8_lzf.h5");
+    const SnippetFile file = SnippetFile::open(path);
+    check(file.storage().direct_chunks, "chunks u8_lzf.h5: read by its chunks");
+    ImageReader reader = file.reader();
+    OpenOptions through_library;
+    through_library.force_hdf5 = true;
+    const SnippetFile forced = SnippetFile::open(path, through_library);
+    ImageReader forced_reader = forced.reader();
+    std::vector<std::byte> image(file.image().bytes_per_image());
+    std::vector<std::byte> same_image(image.size());
+    bool all = true;
+    for (std::int64_t row = 0; row < file.rows(); ++row) {
+      reader.read(std::span<const std::int64_t>(&row, 1), image);
+      forced_reader.read(std::span<const std::int64_t>(&row, 1), same_image);
+      all = all && image == same_image;
+    }
+    check(all && reader.library_rows() == 0 &&
+              forced_reader.library_rows() == static_cast<std::uint64_t>(file.rows()),
+          "chunks u8_lzf.h5: the images the library gives, without it");
+  }
+
+  // A damaged chunk is the library's to refuse, in its words; the rows
+  // around it are read as before.
+  for (const char* name : {"chunks_gzip_u8.h5", "chunks_shuffle_gzip_u16.h5", "u8_lzf.h5"}) {
+    const bool kit_file = std::string(name) == "u8_lzf.h5";
+    const fs::path source = (kit_file ? fixtures : scratch) / name;
+    const fs::path copy = scratch / (std::string("damaged_") + name);
+    fs::copy_file(source, copy, fs::copy_options::overwrite_existing);
+    const std::vector<Chunk> chunks = chunks_of(to_utf8(source));
+    // A chunk that went through its compressor: noise in its place is no stream.
+    const auto hit = std::find_if(chunks.begin(), chunks.end(), [](const Chunk& chunk) {
+      return chunk.mask == 0 && chunk.size >= 8;
+    });
+    check(hit != chunks.end(), std::format("damaged {}: a chunk to damage", name));
+    if (hit == chunks.end()) {
+      continue;
+    }
+    overwrite(copy, hit->address, Bytes(static_cast<std::size_t>(hit->size), 0xFF));
+
+    const SnippetFile whole = SnippetFile::open(to_utf8(source));
+    const SnippetFile damaged = SnippetFile::open(to_utf8(copy));
+    ImageReader whole_reader = whole.reader();
+    ImageReader reader = damaged.reader();
+    std::vector<std::byte> image(whole.image().bytes_per_image());
+    std::vector<std::byte> want(image.size());
+    int refused = 0;
+    bool worded = true;
+    bool others = true;
+    for (std::int64_t row = 0; row < whole.rows(); ++row) {
+      whole_reader.read(std::span<const std::int64_t>(&row, 1), want);
+      try {
+        reader.read(std::span<const std::int64_t>(&row, 1), image);
+        others = others && image == want;
+      } catch (const std::exception& error) {
+        ++refused;
+        worded = worded && std::string(error.what()).find("cannot read rows") != std::string::npos;
+      }
+    }
+    check(damaged.storage().direct_chunks && refused == 1 && worded && others &&
+              reader.library_rows() == 0,
+          std::format("damaged {}: {} row refused, the others as they were", name, refused));
+  }
+
+  // Float images are all read when the file is opened, to find a value
+  // outside 0 to 1: a damaged chunk stops it there.
+  {
+    const fs::path source = scratch / "chunks_shuffle_gzip_f32.h5";
+    const fs::path copy = scratch / "damaged_chunks_shuffle_gzip_f32.h5";
+    fs::copy_file(source, copy, fs::copy_options::overwrite_existing);
+    const Chunk last = chunks_of(to_utf8(source)).back();
+    overwrite(copy, last.address, Bytes(static_cast<std::size_t>(last.size), 0xFF));
+    expect_error("damaged chunks_shuffle_gzip_f32.h5", "cannot read rows",
+                 [&] { SnippetFile::open(to_utf8(copy)); });
+  }
+
+  // A chunk that was never written reads as the fill value, which the
+  // library knows and the readers do not.
+  {
+    const kit::Snippets s = chunk_snippets(6, 5, 4, 3, "uint8", false, engine);
+    const fs::path path = scratch / "chunks_unwritten.h5";
+    kit::write_snippets(path, s);
+    constexpr hsize_t kMissing = 2;
+    {
+      const h5w::File file = h5w::reopen(to_utf8(path));
+      h5w::remove(file.get(), "images");
+      const std::vector<hsize_t> shape = {6, 5, 4, 3};
+      const std::vector<hsize_t> chunk = {1, 5, 4, 3};
+      const h5::Dataspace space(H5Screate_simple(4, shape.data(), nullptr));
+      const h5::PropertyList plist(H5Pcreate(H5P_DATASET_CREATE));
+      H5Pset_chunk(plist.get(), 4, chunk.data());
+      H5Pset_deflate(plist.get(), 4);
+      const std::uint8_t fill = 9;
+      H5Pset_fill_value(plist.get(), H5T_NATIVE_UINT8, &fill);
+      const h5::Dataset images(H5Dcreate2(file.get(), "images", H5T_STD_U8LE, space.get(),
+                                          H5P_DEFAULT, plist.get(), H5P_DEFAULT));
+      for (hsize_t row = 0; row < shape[0]; ++row) {
+        if (row == kMissing) {
+          continue;
+        }
+        const std::vector<hsize_t> start = {row, 0, 0, 0};
+        H5Sselect_hyperslab(space.get(), H5S_SELECT_SET, start.data(), nullptr, chunk.data(),
+                            nullptr);
+        const h5::Dataspace memory(H5Screate_simple(4, chunk.data(), nullptr));
+        if (H5Dwrite(images.get(), H5T_NATIVE_UINT8, memory.get(), space.get(), H5P_DEFAULT,
+                     s.images.bytes.data() + row * s.images.row_bytes()) < 0) {
+          h5::fail("cannot write a row of the unwritten-chunk file");
+        }
+      }
+    }
+    const SnippetFile file = SnippetFile::open(to_utf8(path));
+    ImageReader reader = file.reader();
+    const std::size_t size = s.images.row_bytes();
+    std::vector<std::byte> image(size);
+    bool written = true;
+    bool filled = false;
+    for (std::int64_t row = 0; row < file.rows(); ++row) {
+      reader.read(std::span<const std::int64_t>(&row, 1), image);
+      if (row == static_cast<std::int64_t>(kMissing)) {
+        filled = std::all_of(image.begin(), image.end(),
+                             [](std::byte value) { return value == std::byte{9}; });
+      } else {
+        written = written &&
+                  std::memcmp(image.data(),
+                              s.images.bytes.data() + static_cast<std::size_t>(row) * size,
+                              size) == 0;
+      }
+    }
+    check(file.storage().direct_chunks && written && filled && reader.library_rows() == 1,
+          std::format("chunks: a chunk never written is the fill value, from the library "
+                      "({} rows through it)",
+                      reader.library_rows()));
+  }
+}
+
 // ---- datasets written in pieces --------------------------------------------------
 
 void test_pieces(const fs::path& scratch) {
@@ -666,6 +1065,8 @@ int main(int argc, char** argv) {
     fs::create_directories(scratch);
     test_lzf_streams();
     test_lzf_files(fixtures, scratch);
+    test_chunk_stages();
+    test_chunk_reads(fixtures, scratch);
     test_pieces(scratch);
     test_copies(fixtures, scratch);
     test_cache_rule();

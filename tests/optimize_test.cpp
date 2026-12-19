@@ -795,11 +795,13 @@ void check_options(const Paths& paths, bool cuda) {
       const Loaded out = load(to_utf8(out_path));
       const std::vector<std::int64_t> order = expected_order(extras_in, false, false);
       check_rows(label, extras_in, out, order, false, true);
-      check(!out.storage.direct && out.storage.compressed && out.storage.images_per_chunk == 1 &&
+      check(!out.storage.direct && out.storage.direct_chunks && out.storage.compressed &&
+                out.storage.images_per_chunk == 1 &&
                 out.storage.layout == "chunked (1, 12, 10, 3) +gzip" && out.warning.empty(),
             std::format("{}: storage is '{}'", label, out.storage.layout));
       check_carried(label, extras, to_utf8(out_path), order, options);
-      check(contains(done.out, "chunked (1, 12, 10, 3) +gzip, read through HDF5"),
+      check(contains(done.out, "chunked (1, 12, 10, 3) +gzip, a chunk per image, decoded by the "
+                               "thread that reads it"),
             label + ": says how the output is stored");
     }
   }

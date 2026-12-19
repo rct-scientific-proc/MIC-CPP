@@ -83,8 +83,10 @@ std::string megabytes(std::uintmax_t bytes) {
 }
 
 std::string storage_text(const data::Storage& storage) {
-  return storage.direct ? storage.layout + ", read straight from the file"
-                        : storage.layout + ", read through HDF5";
+  return storage.layout +
+         (storage.direct          ? ", read straight from the file"
+          : storage.direct_chunks ? ", a chunk per image, decoded by the thread that reads it"
+                                  : ", read through HDF5");
 }
 
 void remove_quietly(const fs::path& path) {

@@ -22,6 +22,10 @@ std::string storage_line(const data::Storage& storage) {
   if (storage.direct) {
     return std::format("{}, read straight from the file", storage.layout);
   }
+  if (storage.direct_chunks) {
+    return std::format("{}, a chunk per image, decoded by the thread that reads it",
+                       storage.layout);
+  }
   return std::format("{}, read through HDF5 one thread at a time ({})", storage.layout,
                      storage.why_not_direct);
 }

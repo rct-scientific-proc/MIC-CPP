@@ -58,8 +58,10 @@ int run_readbench(const ReadBenchOptions& options) {
                            options.split, rows.size(), image.height, image.width, image.channels,
                            data::pixel_type_name(image.type), image_bytes, megabytes);
   std::cout << std::format("  storage: {}, {}\n", storage.layout,
-                           storage.direct ? "read straight from the file"
-                                          : "read through HDF5 one thread at a time");
+                           storage.direct          ? "read straight from the file"
+                           : storage.direct_chunks ? "a chunk per image, decoded by the thread "
+                                                     "that reads it"
+                                                   : "read through HDF5 one thread at a time");
   if (const std::string warning = data::storage_warning(file); !warning.empty()) {
     std::cout << warning << '\n';
   }

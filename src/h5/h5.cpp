@@ -1,5 +1,7 @@
 #include "h5/h5.h"
 
+#include <zlib.h>
+
 #include <algorithm>
 #include <array>
 #include <cstring>
@@ -430,6 +432,7 @@ DatasetInfo describe(const Dataset& dataset) {
       fail("cannot read a filter in the dataset's pipeline");
     }
     info.filters.push_back(filter_name(id, name.data()));
+    info.filter_ids.push_back(id);
     if (!filter_available(id)) {
       info.unavailable_filters.push_back(info.filters.back());
     }
@@ -884,6 +887,132 @@ void write_attribute(hid_t object, const std::string& name, std::int64_t value) 
   if (H5Awrite(attribute.get(), H5T_NATIVE_INT64, &value) < 0) {
     fail("cannot write attribute '" + name + "'");
   }
+}
+
+// ---- chunks decoded without the library ------------------------------------------
+
+namespace {
+
+// H5Dchunk_iter callback: notes where each chunk lies. Called from C, so
+// nothing may escape it.
+int note_chunk(const hsize_t* offset, unsigned mask, haddr_t address, hsize_t size,
+               void* data) noexcept {
+  auto& places = *static_cast<std::vector<ChunkPlace>*>(data);
+  if (offset != nullptr && offset[0] < places.size() && address != HADDR_UNDEF &&
+      size <= std::numeric_limits<std::uint32_t>::max()) {
+    places[static_cast<std::size_t>(offset[0])] = {static_cast<std::uint64_t>(address),
+                                                   static_cast<std::uint32_t>(size), mask};
+  }
+  return 0;
+}
+
+// HDF5's shuffle filter stores the first byte of every element, then the
+// second of every element, and so on; this puts them back together.
+void unshuffle(std::span<const std::byte> from, std::byte* to, std::size_t width) noexcept {
+  const std::size_t count = width > 1 ? from.size() / width : 0;
+  for (std::size_t b = 0; b < width && count > 0; ++b) {
+    const std::byte* const source = from.data() + b * count;
+    for (std::size_t i = 0; i < count; ++i) {
+      to[i * width + b] = source[i];
+    }
+  }
+  // One-byte elements, which the filter leaves alone, and what is left over.
+  std::memcpy(to + count * width, from.data() + count * width, from.size() - count * width);
+}
+
+}  // namespace
+
+std::optional<std::vector<ChunkStage>> chunk_stages(const DatasetInfo& info) {
+  std::vector<ChunkStage> stages;
+  int compressors = 0;
+  for (const H5Z_filter_t id : info.filter_ids) {
+    if (id == H5Z_FILTER_SHUFFLE) {
+      stages.push_back(ChunkStage::shuffle);
+    } else if (id == H5Z_FILTER_DEFLATE) {
+      stages.push_back(ChunkStage::gzip);
+      ++compressors;
+    } else if (id == kLzfFilter) {
+      stages.push_back(ChunkStage::lzf);
+      ++compressors;
+    } else {
+      return std::nullopt;
+    }
+  }
+  if (compressors > 1 || stages.size() > 32) {
+    return std::nullopt;
+  }
+  return stages;
+}
+
+std::vector<ChunkPlace> row_chunks(const Dataset& dataset, hsize_t rows) {
+  std::vector<ChunkPlace> places(static_cast<std::size_t>(rows));
+  if (H5Dchunk_iter(dataset.get(), H5P_DEFAULT, note_chunk, &places) < 0) {
+    fail("cannot list the dataset's chunks");
+  }
+  return places;
+}
+
+bool decode_chunk(std::span<const ChunkStage> stages, std::uint32_t skipped,
+                  std::size_t element_size, std::span<std::byte> work, std::size_t stored,
+                  std::span<std::byte> spare, std::span<std::byte> out) noexcept {
+  const std::size_t size = out.size();
+  if (stored > work.size() || work.size() < size || spare.size() < size ||
+      size > std::numeric_limits<std::uint32_t>::max()) {
+    return false;
+  }
+  const auto applied = [&](std::size_t i) { return ((skipped >> i) & 1u) == 0; };
+  std::size_t left = 0;
+  for (std::size_t i = 0; i < stages.size(); ++i) {
+    left += applied(i) ? 1 : 0;
+  }
+  if (left == 0) {
+    if (stored == size && size > 0) {
+      std::memcpy(out.data(), work.data(), size);
+    }
+    return stored == size;
+  }
+  // The stages are undone last first, each from one buffer into the other
+  // and the last of them into `out`. Every stage but the one compressor
+  // keeps the size, so whatever a stage gives is `size` bytes or the chunk
+  // is damaged.
+  std::span<const std::byte> from = work.first(stored);
+  bool in_work = true;
+  for (std::size_t i = stages.size(); i-- > 0;) {
+    if (!applied(i)) {
+      continue;
+    }
+    --left;
+    std::byte* const to = left == 0 ? out.data() : (in_work ? spare.data() : work.data());
+    switch (stages[i]) {
+      case ChunkStage::gzip: {
+        uLongf got = static_cast<uLongf>(size);
+        if (uncompress(reinterpret_cast<Bytef*>(to), &got,
+                       reinterpret_cast<const Bytef*>(from.data()),
+                       static_cast<uLong>(from.size())) != Z_OK ||
+            got != size) {
+          return false;
+        }
+        break;
+      }
+      case ChunkStage::lzf: {
+        std::size_t got = 0;
+        if (lzf_decode(from, std::span<std::byte>(to, size), got) != LzfStatus::ok ||
+            got != size) {
+          return false;
+        }
+        break;
+      }
+      case ChunkStage::shuffle:
+        if (from.size() != size) {
+          return false;
+        }
+        unshuffle(from, to, element_size);
+        break;
+    }
+    from = std::span<const std::byte>(to, size);
+    in_work = !in_work;
+  }
+  return true;
 }
 
 // ---- LZF ----------------------------------------------------------------------

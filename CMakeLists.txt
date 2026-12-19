@@ -22,6 +22,9 @@ find_package(TIFF REQUIRED)
 find_package(libjpeg-turbo CONFIG REQUIRED)
 find_package(Stb REQUIRED)
 find_package(Threads REQUIRED)
+# For the compressed chunks mic inflates itself, off the HDF5 lock. HDF5
+# brings the same library in for its own gzip filter.
+find_package(ZLIB REQUIRED)
 if(TARGET libjpeg-turbo::turbojpeg)
   set(MIC_TURBOJPEG_TARGET libjpeg-turbo::turbojpeg)
 else()
@@ -54,7 +57,7 @@ add_library(mic_h5 STATIC
   src/h5/h5.cpp
 )
 target_include_directories(mic_h5 PUBLIC src)
-target_link_libraries(mic_h5 PUBLIC ${MIC_HDF5_TARGET} PRIVATE mic_warnings)
+target_link_libraries(mic_h5 PUBLIC ${MIC_HDF5_TARGET} PRIVATE ZLIB::ZLIB mic_warnings)
 
 # ---- mic_data: the dataset file and the batch loader (no torch) ---------------
 # Its public headers are free of HDF5 too: images leave it as the bytes the
@@ -233,7 +236,6 @@ if(MIC_BUILD_TESTS)
   # Image files: TIFF through libtiff, JPEG through TurboJPEG, 8-bit PNG and
   # BMP through stb_image_write (third-party code: its header is a system
   # one, so mic's warning flags pass over it), the other PNGs on zlib.
-  find_package(ZLIB REQUIRED)
   target_include_directories(mic_kit SYSTEM PRIVATE "${Stb_INCLUDE_DIR}")
   target_link_libraries(mic_kit PRIVATE TIFF::TIFF ${MIC_TURBOJPEG_TARGET} ZLIB::ZLIB)
 
@@ -267,8 +269,8 @@ if(MIC_BUILD_TESTS)
   # The HDF5 layer: LZF streams and files, datasets written in pieces, copies
   # between files.
   add_executable(mic_h5_test tests/h5_test.cpp)
-  target_link_libraries(mic_h5_test PRIVATE mic_data mic_h5 nlohmann_json::nlohmann_json
-                                            mic_warnings)
+  target_link_libraries(mic_h5_test PRIVATE mic_data mic_h5 mic_kit
+                                            nlohmann_json::nlohmann_json mic_warnings)
   add_test(NAME h5 COMMAND mic_h5_test "${MIC_TEST_FIXTURES}")
 
   add_executable(mic_ckpt_test tests/ckpt_test.cpp)

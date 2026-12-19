@@ -26,8 +26,14 @@ namespace detail {
 // long as anything can still read from it.
 struct SnippetSource {
   h5::File file;
-  h5::Dataset images;                   // open only when reads go through HDF5
+  h5::Dataset images;                   // open unless the images are contiguous and read direct
   hid_t memory_type = H5I_INVALID_HID;  // a predefined type: not ours to close
+  // For a file read by its chunks: where each image's chunk lies, what was
+  // done to it on writing, and where the file ends.
+  std::vector<h5::ChunkPlace> chunks;
+  std::vector<h5::ChunkStage> stages;
+  std::size_t element_size = 0;
+  std::uint64_t file_bytes = 0;
 
   SnippetSource() = default;
   SnippetSource(const SnippetSource&) = delete;
@@ -46,6 +52,9 @@ namespace {
 constexpr std::size_t kMiB = std::size_t{1} << 20;
 // The most memory the decompressed chunks of a file's images are given.
 constexpr std::size_t kLargestCache = 1024 * kMiB;
+// The largest image a reader decompresses itself: it keeps two buffers of
+// the size, and zlib counts in 32 bits on Windows.
+constexpr std::size_t kLargestChunkImage = 1024 * kMiB;
 
 // IEEE half precision to single, exactly.
 float half_to_float(std::uint16_t half) noexcept {
@@ -264,6 +273,29 @@ SnippetFile SnippetFile::open(const std::string& path, const OpenOptions& option
       const std::size_t cache = image_cache_bytes(chunk_bytes, chunks_per_image);
       images.reset();
       source->images = h5::open_dataset(file, "images", cache, cache / chunk_bytes);
+
+      // One image to a chunk - what `mic optimize-h5 --compression gzip`
+      // writes - behind filters mic can undo: the readers take the chunks
+      // from the file themselves and decompress them side by side. Through
+      // the library every thread waits for the one that is decompressing.
+      const bool one_image = info.chunk[0] == 1 &&
+                             std::equal(info.chunk.begin() + 1, info.chunk.end(),
+                                        info.shape.begin() + 1);
+      const auto stages = h5::chunk_stages(info);
+      if (!options.force_hdf5 && one_image && stages && info.plain_little_endian &&
+          image_bytes <= kLargestChunkImage) {
+        try {
+          source->chunks = h5::row_chunks(source->images, rows);
+          source->stages = *stages;
+          source->element_size = info.element_size;
+          source->file_bytes = PositionalFile(path).size();
+          out.storage_.direct_chunks = true;
+        } catch (const h5::Error&) {
+          // The chunks cannot be listed: the library reads them, or says why
+          // it cannot.
+          source->chunks.clear();
+        }
+      }
     } else {
       source->images = std::move(images);
     }
@@ -453,8 +485,31 @@ ImageReader SnippetFile::reader() const {
   if (storage_.direct) {
     reader.file_ = PositionalFile(path_);
     reader.offset_ = storage_.offset;
+  } else if (storage_.direct_chunks) {
+    reader.file_ = PositionalFile(path_);
+    reader.by_chunk_ = true;
   }
   return reader;
+}
+
+bool ImageReader::read_chunk(std::int64_t row, std::span<std::byte> out) {
+  const detail::SnippetSource& source = *source_;
+  const h5::ChunkPlace place = source.chunks[static_cast<std::size_t>(row)];
+  // No compressor here adds an eighth to what it cannot shrink: a chunk
+  // larger than that is the library's to make sense of, as is one that
+  // runs past the end of the file.
+  const std::size_t room = out.size() + out.size() / 8 + 4096;
+  if (place.bytes == 0 || place.bytes > room || place.offset > source.file_bytes ||
+      place.bytes > source.file_bytes - place.offset) {
+    return false;
+  }
+  if (work_.size() != room) {
+    work_.resize(room);
+    spare_.resize(out.size());
+  }
+  file_.read_at(place.offset, std::span<std::byte>(work_.data(), place.bytes));
+  return h5::decode_chunk(source.stages, place.skipped, source.element_size, work_, place.bytes,
+                          spare_, out);
 }
 
 void ImageReader::read(std::span<const std::int64_t> rows, std::span<std::byte> out) {
@@ -480,12 +535,24 @@ void ImageReader::read(std::span<const std::int64_t> rows, std::span<std::byte> 
                       first < 0 ? first : first + static_cast<std::int64_t>(run) - 1, row_count_));
     }
     const std::span<std::byte> target = out.subspan(done * bytes_per_image_, run * bytes_per_image_);
-    if (file_.is_open()) {
+    if (by_chunk_) {
+      for (std::size_t i = 0; i < run; ++i) {
+        const std::int64_t row = first + static_cast<std::int64_t>(i);
+        const std::span<std::byte> image = target.subspan(i * bytes_per_image_, bytes_per_image_);
+        if (!read_chunk(row, image)) {
+          const std::scoped_lock lock(h5::library_mutex());
+          h5::read_rows(source_->images, static_cast<hsize_t>(row), 1, source_->memory_type,
+                        image.data());
+          ++library_rows_;
+        }
+      }
+    } else if (file_.is_open()) {
       file_.read_at(offset_ + static_cast<std::uint64_t>(first) * bytes_per_image_, target);
     } else {
       const std::scoped_lock lock(h5::library_mutex());
       h5::read_rows(source_->images, static_cast<hsize_t>(first), static_cast<hsize_t>(run),
                     source_->memory_type, target.data());
+      library_rows_ += run;
     }
     done += run;
   }
