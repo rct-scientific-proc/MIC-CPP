@@ -280,7 +280,7 @@ if(MIC_BUILD_TESTS)
   # dataset files, ckptinfo and evaluate over the model cases, infer over
   # scenes tiled from their test snippets.
   add_executable(mic_cli_test tests/cli_test.cpp)
-  target_link_libraries(mic_cli_test PRIVATE mic_cli mic_h5 TIFF::TIFF
+  target_link_libraries(mic_cli_test PRIVATE mic_cli mic_h5 mic_kit TIFF::TIFF
                                              nlohmann_json::nlohmann_json mic_warnings)
   add_test(NAME fixtures COMMAND mic_cli_test fixtures "${MIC_TEST_FIXTURES}")
   add_test(NAME evaluate COMMAND mic_cli_test evaluate "${MIC_TEST_FIXTURES}")
