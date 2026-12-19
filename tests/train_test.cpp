@@ -2631,10 +2631,14 @@ void check_weights(const Paths& paths) {
                                                {"--weights", paths.file("torch_not_resnet.pth")}))),
                    "not the state dict of a ResNet");
     ++checks;
-    expect_refusal("a PyTorch file whose tensors have other shapes",
-                   run_cli(with({"train"}, with(frozen(small, dir, "32"),
-                                               {"--weights", paths.file("torch_nested_p2.pth")}))),
-                   "the weights do not fit the network");
+    // Its tensors bear ResNet-18's names (the stem is not tiny's 8 wide), so
+    // it is refused by a ResNet-18 run for their shapes.
+    expect_refusal(
+        "a PyTorch file whose tensors have other shapes",
+        run_cli(with({"train"},
+                     with(with_option(frozen(small, dir, "32"), "--arch", "resnet18"),
+                          {"--weights", paths.file("torch_nested_p2.pth")}))),
+        "the weights do not fit the network");
     check(!fs::exists(dir), "weights refused: no directory is made");
   }
 
