@@ -188,10 +188,15 @@ DetectResult run_detect(const DetectOptions& o, std::ostream& log) {
   bool labelled = false;
   Json chips = Json::array();
   const std::int64_t p = meta.pixels;
+  std::vector<const ProjectImage*> listed;
+  for (const Source& source : sources) {
+    listed.push_back(&source.image);
+  }
+  GroundImageLoader loader(std::move(listed), meta.metres, p, o.gsd);
   for (std::size_t i = 0; i < sources.size(); ++i) {
     progress.show(std::format("  detecting {}/{}", i + 1, sources.size()));
     const Source& source = sources[i];
-    const GroundImage ground = load_ground_image(source.image, meta.metres, p, o.gsd);
+    const GroundImage ground = loader.next();
     if (ground.bytes.channels != meta.bands) {
       throw std::runtime_error(std::format("{} has {} bands; the detector was trained on {}",
                                            source.image.path, ground.bytes.channels, meta.bands));

@@ -236,10 +236,15 @@ MineResult run_detect_mine(const MineOptions& o, std::ostream& log) {
   waiting += ".chips.tmp";
   Spool spool(waiting);
   std::vector<std::uint8_t> chips;
+  std::vector<const ProjectImage*> every;
+  for (const ProjectImage& image : project.images) {
+    every.push_back(&image);
+  }
+  GroundImageLoader loader(std::move(every), meta.metres, meta.pixels, o.gsd);
   for (std::size_t i = 0; i < n; ++i) {
     progress.show(std::format("  detecting {}/{}", i + 1, n));
     const ProjectImage& image = project.images[i];
-    const GroundImage ground = load_ground_image(image, meta.metres, meta.pixels, o.gsd);
+    const GroundImage ground = loader.next();
     if (ground.bytes.channels != meta.bands) {
       progress.clear();
       throw ProjectError(std::format("{} has {} bands; the detector was trained on {}",

@@ -257,12 +257,19 @@ TrainResult run_detect_train(const TrainOptions& o, std::ostream& log) {
   std::vector<std::optional<GroundImage>> ground(n);
   std::int64_t bands = 0;
   std::string bands_from;
+  std::vector<const ProjectImage*> wanted;
+  for (std::size_t i = 0; i < n; ++i) {
+    if (o.dry_run || split[i] != Split::test) {
+      wanted.push_back(&project.images[i]);
+    }
+  }
+  GroundImageLoader loader(std::move(wanted), o.metres, o.pixels, o.gsd);
   for (std::size_t i = 0; i < n; ++i) {
     if (!o.dry_run && split[i] == Split::test) {
       continue;
     }
     progress.show(std::format("  reading images {}/{}", i + 1, n));
-    ground[i] = load_ground_image(project.images[i], o.metres, o.pixels, o.gsd);
+    ground[i] = loader.next();
     const std::int64_t have = ground[i]->bytes.channels;
     if (bands == 0) {
       bands = have;

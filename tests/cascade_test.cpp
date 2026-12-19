@@ -270,6 +270,83 @@ void check_project(const fs::path& fixtures, const std::string& key, const Json&
   }
 }
 
+// A project's images through the loader that reads them ahead on threads:
+// in the list's order whatever the thread count, each as load_ground_image
+// gives it; an image that cannot be read throws at its own place and the
+// ones after it still come; one past the last is refused; a loader dropped
+// with images unread stops.
+void check_loader(const fs::path& fixtures, const Json& spec) {
+  const fs::path file = fixtures / to_path(spec.at("file").get<std::string>());
+  const cascade::Project project = cascade::read_project(to_utf8(file), {});
+  const std::size_t n = project.images.size();
+  if (n < 4) {
+    expect(false, "the loader: a project of at least four images");
+    return;
+  }
+  std::vector<cascade::GroundImage> plain;
+  std::vector<const cascade::ProjectImage*> all;
+  for (const cascade::ProjectImage& image : project.images) {
+    plain.push_back(cascade::load_ground_image(image, 12.0, 24, std::nullopt));
+    all.push_back(&image);
+  }
+  const auto same = [](const cascade::GroundImage& a, const cascade::GroundImage& b) {
+    bool equal = a.width == b.width && a.height == b.height && a.metres_x == b.metres_x &&
+                 a.metres_y == b.metres_y && a.bytes.width == b.bytes.width &&
+                 a.bytes.height == b.bytes.height && a.bytes.channels == b.bytes.channels &&
+                 a.bytes.values == b.bytes.values && a.labels.size() == b.labels.size() &&
+                 a.points.size() == b.points.size();
+    for (std::size_t k = 0; equal && k < a.labels.size(); ++k) {
+      equal = a.labels[k].x == b.labels[k].x && a.labels[k].y == b.labels[k].y &&
+              a.labels[k].class_index == b.labels[k].class_index &&
+              a.points[k].x == b.points[k].x && a.points[k].y == b.points[k].y;
+    }
+    return equal;
+  };
+  for (const std::size_t threads : {std::size_t{0}, std::size_t{1}, std::size_t{3}, std::size_t{64}}) {
+    cascade::GroundImageLoader loader(all, 12.0, 24, std::nullopt, threads);
+    std::size_t right = 0;
+    for (std::size_t i = 0; i < n; ++i) {
+      right += same(loader.next(), plain[i]) ? 1 : 0;
+    }
+    expect(right == n, std::format("the loader on {} threads: {} of {} images as they are read "
+                                   "one by one, in order",
+                                   threads, right, n));
+    try {
+      (void)loader.next();
+      expect(false, "the loader: one past the last image is refused");
+    } catch (const std::logic_error&) {
+      expect(true, "the loader: one past the last image is refused");
+    }
+  }
+  // The second image is not there.
+  cascade::ProjectImage missing = project.images[1];
+  missing.path = "not_there.tif";
+  missing.resolved = to_utf8(fixtures / "cascade" / "not_there.tif");
+  std::vector<const cascade::ProjectImage*> holed = all;
+  holed[1] = &missing;
+  for (const std::size_t threads : {std::size_t{1}, std::size_t{4}}) {
+    cascade::GroundImageLoader loader(holed, 12.0, 24, std::nullopt, threads);
+    const std::string on = std::format("the loader on {} threads, an image that is not there", threads);
+    expect(same(loader.next(), plain[0]), on + ": the image before it");
+    expect_error<std::runtime_error>([&] { (void)loader.next(); }, "not_there.tif",
+                                     on + ": thrown at its own place");
+    expect(same(loader.next(), plain[2]) && same(loader.next(), plain[3]),
+           on + ": the images after it");
+  }
+  // Dropped before every image was asked for, and before any was.
+  {
+    cascade::GroundImageLoader loader(all, 12.0, 24, std::nullopt, 2);
+    expect(same(loader.next(), plain[0]), "the loader: dropped after one image");
+  }
+  {
+    const cascade::GroundImageLoader loader(all, 12.0, 24, std::nullopt, 3);
+  }
+  {
+    const cascade::GroundImageLoader none({}, 12.0, 24, std::nullopt);
+  }
+  expect(true, "the loader: dropped with images unread");
+}
+
 void check_refusals(const fs::path& fixtures, const Json& refusals) {
   for (const Json& refusal : refusals) {
     cascade::TrainOptions options;
@@ -897,6 +974,7 @@ int main(int argc, char** argv) {
     for (const auto& [key, spec] : cases.at("projects").items()) {
       check_project(fixtures, key, spec);
     }
+    check_loader(fixtures, cases.at("projects").at("learn"));
     check_refusals(fixtures, cases.at("refusals"));
     check_stretch(fixtures, h5, cases.at("stretch"));
     check_stretch_shortcuts();

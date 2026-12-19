@@ -1061,9 +1061,10 @@ On CUDA the three commands run their networks in mixed precision, with the
 losses and the scores in single precision; `--no-amp` turns it off. A
 ResNet-18 detector on tiles of 256 pixels trains 1.6 times as fast with it
 (72 batches of 16 in 1.4 s against 2.3 s on an RTX 4070), to the same recall
-and average precision. `detect-mine` cuts the chips while each image is in
-memory and keeps them in `<out>.chips.tmp` beside the dataset until its last
-step.
+and average precision. The three commands read the images on up to four
+threads, a few ahead of the one the network is on, and always in the
+project's order. `detect-mine` cuts the chips while each image is in memory
+and keeps them in `<out>.chips.tmp` beside the dataset until its last step.
 
 On the tests' project - 12 RGB scenes of about 120 m square at 0.4 to 0.6 m a
 pixel, each with 9 objects of three classes and 4 unlabelled look-alikes -

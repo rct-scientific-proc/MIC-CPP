@@ -10,6 +10,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <span>
 #include <vector>
@@ -48,6 +49,29 @@ struct GroundImage {
 // gsd is not given.
 GroundImage load_ground_image(const ProjectImage& image, double metres, std::int64_t pixels,
                               std::optional<double> gsd);
+
+// load_ground_image for each image of a list, on a few threads: the images
+// are read ahead of the one asked for - never more than the threads at a
+// time - and handed out in the list's order, so that the next is being read
+// while the networks are over this one. The images must outlive the loader.
+class GroundImageLoader {
+ public:
+  // threads 0: as many as the machine has cores, at most 4.
+  GroundImageLoader(std::vector<const ProjectImage*> images, double metres, std::int64_t pixels,
+                    std::optional<double> gsd, std::size_t threads = 0);
+  ~GroundImageLoader();
+  GroundImageLoader(const GroundImageLoader&) = delete;
+  GroundImageLoader& operator=(const GroundImageLoader&) = delete;
+
+  // The next image of the list: what load_ground_image returns for it, or
+  // what it throws - for that image, whatever became of those read ahead.
+  // Throws std::logic_error past the end of the list.
+  GroundImage next();
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
 
 // Proposals made on the resampled image, at their places in the image's own
 // pixels.
