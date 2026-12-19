@@ -81,14 +81,16 @@
 //     offset (2, h, w) float32 (x then y; 0 where no point), mask (h, w) uint8.
 //   proposals[]: {h5, about, classes, grid [h, w], floor, max_proposals, image [W, H],
 //     resampled [W', H'], expected[] in order {col, row, class, score, resampled_x,
-//     resampled_y, x, y, in_image}}; h5 proposals/NN/heat (K, h, w), offset (2, h, w) float32.
+//     resampled_y, x, y, in_image}, thinning[] {metres_per_pixel [x, y], radius, max_count,
+//     peaks (every peak, uncut), expected[] in order {col, row, class, score, resampled_x,
+//     resampled_y, x, y}}}; h5 proposals/NN/heat (K, h, w), offset (2, h, w) float32.
 //   matching[]: {about, match_metres, images[] {metres_per_pixel, proposals [[x, y, score]...]
 //     (cell order), objects [[x, y, class]...] (project order), found (per proposal: the
 //     object's index or -1)}, objects, curve[] (one per distinct score, highest first)
 //     {threshold, proposals, found, recall, false_alarms_per_image, average_precision},
 //     recall_targets[] {recall_target, threshold | null}, mining[] {threshold,
-//     max_negatives, hard_negative, rows[] {image, x, y, label, gt, score | null, kind,
-//     proposal, object}}}.
+//     max_negatives, object_metres, hard_negative, rows[] {image, x, y, label, gt, score |
+//     null, kind, proposal, object}}}.
 //
 // ---- where cascade.md leaves room: the choices made here --------------------------------
 //
@@ -116,17 +118,20 @@
 //     offset. (float)exp(-(dx*dx + dy*dy) / (2*s*s)) in double. Offsets are x / 4 - j in
 //     double, stored as float32.
 //   - Proposals: neighbours beyond the grid are ignored; a peak in the zero padding is kept
-//     (cascade.md drops none) and marked in_image false. x = x' * W / W' left to right.
-//     The floors are exact in float32 or no score sits at the float below them.
+//     by the decoding and marked in_image false; thinning drops it. x = x' * W / W' left
+//     to right. The floors are exact in float32 or no score sits at the float below them.
+//     Thinning measures as matching does, the radius included in "near"; no distance lies
+//     within 1e-9 of the radius unless exactly at it.
 //   - Matching: within the reach is inclusive (distance <= R), the distance on the ground
 //     (dx * metres_x, dy * metres_y), sqrt in double; equal distances to the first object
 //     in project order; equal scores in list (cell) order. No distance lies within 1e-9 of
 //     the reach unless exactly at it. Average precision as cascade.md now has it: the
 //     precision at each finding proposal's score (equal scores one rank), summed, over all
 //     objects. A threshold never reached is null.
-//   - Mining rows (order not in cascade.md; compare as a set if mic orders otherwise): image
-//     by image, proposals at or above the threshold from the highest score down - found, or
-//     a mistake while fewer than max_negatives - then missed objects in project order.
+//   - Mining rows (in cascade.md's order): image by image, proposals at or above the
+//     threshold from the highest score down - found, or a mistake while fewer than
+//     max_negatives and not within object_metres of an object (inclusive) - then missed
+//     objects in project order.
 #include "kit/cascade_projects.h"
 #include "kit/h5w.h"
 #include "kit/kit.h"

@@ -288,6 +288,14 @@ if(MIC_BUILD_TESTS)
                                                 nlohmann_json::nlohmann_json mic_warnings)
   add_test(NAME detect COMMAND mic_detect_test "${MIC_TEST_FIXTURES}")
 
+  # The detection cascade's rules against the kit's oracle: projects, ground,
+  # stretch, splits, chips, targets, proposals, matching, mining. Nothing
+  # trains; LibTorch is linked only because mic_cascade is.
+  add_executable(mic_cascade_test tests/cascade_test.cpp)
+  target_link_libraries(mic_cascade_test PRIVATE mic_cascade mic_image mic_h5
+                                                 nlohmann_json::nlohmann_json mic_warnings)
+  add_test(NAME cascade COMMAND mic_cascade_test "${MIC_TEST_FIXTURES}")
+
   # The one test that sees LibTorch's headers: it reaches into the engine.
   add_executable(mic_engine_test tests/engine_test.cpp)
   if(MSVC)
@@ -328,6 +336,19 @@ if(MIC_BUILD_TESTS)
                                                nlohmann_json::nlohmann_json mic_warnings)
   add_test(NAME train COMMAND mic_train_test "${MIC_TEST_FIXTURES}")
 
+  # The cascade end to end: detect-train, detect-mine, train and detect on
+  # the kit's learn project, and what they refuse.
+  add_executable(mic_cascade_cli_test tests/cascade_cli_test.cpp)
+  if(MSVC)
+    target_compile_options(mic_cascade_cli_test PRIVATE /wd4267 /wd4702)
+  endif()
+  target_link_libraries(mic_cascade_cli_test PRIVATE mic_cli mic_cascade mic_h5
+                                                     ${TORCH_LIBRARIES}
+                                                     nlohmann_json::nlohmann_json mic_warnings)
+  add_test(NAME cascade_pipeline COMMAND mic_cascade_cli_test "${MIC_TEST_FIXTURES}")
+  # Four torch threads: the tiny networks' runs are slower on more.
+  set_tests_properties(cascade_pipeline PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=4")
+
   # mic search: the space file, the sampler on functions with a known best
   # point, the stopping rule, the hook a run offers a search - then whole
   # studies, each checked against what the sampler and the rule give for the
@@ -341,12 +362,13 @@ if(MIC_BUILD_TESTS)
   # time waiting for itself, the more so beside other tests.
   set_tests_properties(search PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=1")
   if(WIN32)
-    set_tests_properties(make_fixtures fixtures evaluate infer optimize train search
+    set_tests_properties(make_fixtures cascade cascade_pipeline fixtures evaluate infer
+                         optimize train search
                          PROPERTIES ENVIRONMENT_MODIFICATION
                          "PATH=path_list_prepend:${TORCH_INSTALL_PREFIX}/lib")
   endif()
-  set_tests_properties(loader metrics h5 checkpoint image detect engine fixtures evaluate
-                       infer optimize train search
+  set_tests_properties(loader metrics h5 checkpoint image detect cascade engine fixtures
+                       evaluate infer optimize train search cascade_pipeline
                        PROPERTIES FIXTURES_REQUIRED test_data)
 endif()
 

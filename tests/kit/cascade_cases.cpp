@@ -10,6 +10,7 @@
 #include <array>
 #include <cmath>
 #include <format>
+#include <limits>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -301,6 +302,15 @@ Json target_cases(Xoshiro& rng, hid_t h5) {
 
 // ---- proposals ------------------------------------------------------------------------
 
+// Proposals thinned to one an object: the ground a pixel of the image covers,
+// the radius and the most kept.
+struct Thinning {
+  double metres_x = 1.0;
+  double metres_y = 1.0;
+  double radius = 0.0;
+  std::int64_t max_count = 1000;
+};
+
 struct ProposalCase {
   std::string about;
   std::int64_t classes = 1;
@@ -311,6 +321,7 @@ struct ProposalCase {
   double floor = 0.05;
   std::int64_t max_proposals = 1000;
   oracle::Scale scale;
+  std::vector<Thinning> thinnings;
 };
 
 // Every peak placed by hand on an 8 x 10 grid (K = 2) over a background
@@ -358,6 +369,10 @@ ProposalCase hand_made(Xoshiro& rng) {
   set(3, 6, std::nextafter(0.5F, 1.0F), 0.1F, 0.5F, 0.5F);
   set(7, 0, 0.1F, 0.25F, 0.5F, 0.25F);  // exactly the floor, bottom left
   set(3, 1, std::nextafter(0.25F, 0.0F), 0.1F, 0.5F, 0.5F);  // a float below it
+  // Two pixels of the image a resampled pixel: 0.5 m a pixel is a metre a
+  // resampled pixel. The plateau's two peaks are 3 m apart on the ground.
+  c.thinnings = {{0.5, 0.5, 0.0, 1000}, {0.5, 0.5, 3.0, 1000}, {0.4, 0.6, 6.0, 1000},
+                 {0.5, 0.5, 30.0, 2}};
   return c;
 }
 
@@ -397,6 +412,7 @@ ProposalCase bumps(Xoshiro& rng) {
   for (int k = 0; k < 2 * static_cast<int>(cells); ++k) {
     c.offset.push_back(static_cast<float>(rng.uniform(-0.2, 1.2)));
   }
+  c.thinnings = {{0.75, 0.75, 4.0, 1000}, {0.6, 0.45, 7.5, 1000}, {0.75, 0.75, 4.0, 4}};
   return c;
 }
 
@@ -414,6 +430,7 @@ ProposalCase eighths(Xoshiro& rng) {
     c.heat.push_back(static_cast<float>(rng.integer(0, 9)) / 8.0F);
     c.offset.push_back(static_cast<float>(rng.integer(0, 9)) / 8.0F);
   }
+  c.thinnings = {{0.5, 0.5, 2.0, 1000}, {0.5, 0.5, 5.5, 1000}};
   return c;
 }
 
@@ -438,6 +455,9 @@ Json proposal_cases(Xoshiro& rng, hid_t h5) {
     zero.scale = {64, 64, 32, 32};
     zero.heat.assign(2 * 64, 0.0F);
     zero.offset.assign(2 * 64, 0.5F);
+    // Cells 4 resampled pixels apart, 8 image pixels: 4 m at 0.5 m a pixel;
+    // a radius of exactly 4 m takes every other cell of every other row.
+    zero.thinnings = {{0.5, 0.5, 4.0, 1000}, {0.5, 0.5, 3.0, 10}};
     cases.push_back(zero);
   }
 
@@ -469,6 +489,42 @@ Json proposal_cases(Xoshiro& rng, hid_t h5) {
                           {"y", p.y},
                           {"in_image", p.in_image}});
     }
+    // Every peak, for thinning: what mic thins is the uncut list.
+    const std::vector<oracle::Proposal> peaks =
+        oracle::proposals(c.heat, c.offset, c.classes, c.height, c.width, c.floor,
+                          std::numeric_limits<std::int64_t>::max(), c.scale);
+    Json thinnings = Json::array();
+    for (const Thinning& t : c.thinnings) {
+      // No distance within rounding of the radius but those exactly at it.
+      for (const oracle::Proposal& a : peaks) {
+        for (const oracle::Proposal& b : peaks) {
+          const double dx = (a.x - b.x) * t.metres_x;
+          const double dy = (a.y - b.y) * t.metres_y;
+          const double d = std::sqrt(dx * dx + dy * dy);
+          if (d != t.radius && std::fabs(d - t.radius) < 1e-9) {
+            throw std::logic_error("two peaks within rounding of the thinning radius");
+          }
+        }
+      }
+      Json kept = Json::array();
+      for (const std::size_t i : oracle::thin(peaks, t.metres_x, t.metres_y, t.radius,
+                                              t.max_count)) {
+        const oracle::Proposal& p = peaks[i];
+        kept.push_back({{"col", p.col},
+                        {"row", p.row},
+                        {"class", p.class_index},
+                        {"score", p.score},
+                        {"resampled_x", p.resampled_x},
+                        {"resampled_y", p.resampled_y},
+                        {"x", p.x},
+                        {"y", p.y}});
+      }
+      thinnings.push_back({{"metres_per_pixel", {t.metres_x, t.metres_y}},
+                           {"radius", t.radius},
+                           {"max_count", t.max_count},
+                           {"peaks", peaks.size()},
+                           {"expected", kept}});
+    }
     const std::string name = std::format("{:02d}", n);
     const h5w::Group one = h5w::group(group.get(), name);
     put(one.get(), "heat", c.heat, {dim(c.classes), dim(c.height), dim(c.width)});
@@ -481,7 +537,8 @@ Json proposal_cases(Xoshiro& rng, hid_t h5) {
                    {"max_proposals", c.max_proposals},
                    {"image", {c.scale.width, c.scale.height}},
                    {"resampled", {c.scale.resampled_width, c.scale.resampled_height}},
-                   {"expected", expected}});
+                   {"expected", expected},
+                   {"thinning", thinnings}});
   }
   return out;
 }
@@ -493,7 +550,12 @@ struct MatchCase {
   double reach = 3.0;
   std::vector<oracle::ImageRun> images;
   std::vector<double> recall_targets;
-  std::vector<std::pair<double, std::int64_t>> minings;  // (threshold, max negatives)
+  struct Mining {
+    double threshold = 0.1;
+    std::int64_t max_negatives = 500;
+    double object_metres = 6.0;
+  };
+  std::vector<Mining> minings;
 };
 
 MatchCase hand_made_matches() {
@@ -533,7 +595,9 @@ MatchCase hand_made_matches() {
   unseen.objects = {{10.0, 10.0, 0}, {30.0, 30.0, 1}};
   c.images = {square, oblong, empty, unseen};
   c.recall_targets = {0.0, 0.3, 0.5, 0.7, 0.71, 0.98};
-  c.minings = {{0.1, 2}, {0.5, 1}};
+  // At 2 m, the proposal on object 2 found already, and the one beside
+  // object 3, are on objects; at 0.5 m only the first.
+  c.minings = {{0.1, 2, 2.75}, {0.5, 1, 0.5}, {0.05, 100, 0.25}};
   return c;
 }
 
@@ -572,7 +636,7 @@ MatchCase random_matches(Xoshiro& rng, int images, bool coarse) {
     c.images.push_back(image);
   }
   c.recall_targets = {0.25, 0.5, 0.6, 0.7, 0.75, 0.8, 0.9, 0.98, 1.0};
-  c.minings = {{0.1, 3}};
+  c.minings = {{0.1, 3, 4.0}, {0.1, 3, 0.75}};
   return c;
 }
 
@@ -592,6 +656,11 @@ Json match_cases(Xoshiro& rng) {
           const double d = std::sqrt(dx * dx + dy * dy);
           if (d != c.reach && std::fabs(d - c.reach) < 1e-9) {
             throw std::logic_error("a distance within rounding of the reach");
+          }
+          for (const MatchCase::Mining& m : c.minings) {
+            if (d != m.object_metres && std::fabs(d - m.object_metres) < 1e-9) {
+              throw std::logic_error("a distance within rounding of object_metres");
+            }
           }
         }
       }
@@ -630,10 +699,10 @@ Json match_cases(Xoshiro& rng) {
                          {"threshold", threshold ? Json(*threshold) : Json(nullptr)}});
     }
     Json minings = Json::array();
-    for (const auto& [threshold, max_negatives] : c.minings) {
+    for (const MatchCase::Mining& m : c.minings) {
       Json rows = Json::array();
       for (const oracle::MinedRow& row :
-           oracle::mine(c.images, c.reach, threshold, max_negatives, 3)) {
+           oracle::mine(c.images, c.reach, m.threshold, m.max_negatives, m.object_metres, 3)) {
         rows.push_back({{"image", row.image},
                         {"x", row.x},
                         {"y", row.y},
@@ -644,8 +713,9 @@ Json match_cases(Xoshiro& rng) {
                         {"proposal", row.proposal},
                         {"object", row.object}});
       }
-      minings.push_back({{"threshold", threshold},
-                         {"max_negatives", max_negatives},
+      minings.push_back({{"threshold", m.threshold},
+                         {"max_negatives", m.max_negatives},
+                         {"object_metres", m.object_metres},
                          {"hard_negative", 3},
                          {"rows", rows}});
     }

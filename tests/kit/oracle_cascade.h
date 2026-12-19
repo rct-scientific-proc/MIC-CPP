@@ -253,6 +253,15 @@ std::vector<Proposal> proposals(const std::vector<float>& heat, const std::vecto
                                 std::int64_t classes, std::int64_t height, std::int64_t width,
                                 double floor, std::int64_t max_proposals, const Scale& scale);
 
+// One proposal an object (cascade.md, "What it proposes"): of `peaks`, in
+// the order proposals() gives them, those in the image and each farther than
+// `radius` metres on the ground from every one taken before it - (dx *
+// metres_x, dy * metres_y) in the image's own pixels, sqrt in double, the
+// radius included in "near"; at most max_count. A radius of 0 drops none for
+// nearness. Their indices into `peaks`.
+std::vector<std::size_t> thin(const std::vector<Proposal>& peaks, double metres_x,
+                              double metres_y, double radius, std::int64_t max_count);
+
 // ---- proposals against the labels -----------------------------------------------------
 
 // A proposal in the image's own pixels. An image's proposals are listed in
@@ -314,9 +323,12 @@ struct MinedRow {
 };
 // The rows mining makes of the images' proposals at `threshold`: image by
 // image, the proposals from the highest score down (a found object's row,
-// or a mistake's while the image has had fewer than max_negatives), then
-// the objects no proposal found, in project order.
+// or a mistake's while the image has had fewer than max_negatives - unless
+// it lies within object_metres of an object, found or not, on the ground,
+// which leaves it out), then the objects no proposal found, in project
+// order.
 std::vector<MinedRow> mine(const std::vector<ImageRun>& images, double reach, double threshold,
-                           std::int64_t max_negatives, std::int32_t hard_negative);
+                           std::int64_t max_negatives, double object_metres,
+                           std::int32_t hard_negative);
 
 }  // namespace mic::kit::oracle_cascade

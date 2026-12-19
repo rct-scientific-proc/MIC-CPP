@@ -9,7 +9,6 @@
 #include "util/path.h"
 
 #include <algorithm>
-#include <cmath>
 #include <filesystem>
 #include <format>
 #include <iostream>
@@ -178,13 +177,9 @@ MineResult run_detect_mine(const MineOptions& o, std::ostream& log) {
     const std::vector<Proposal> placed = in_image(ground, proposals);
     // A proposal on an object no nearer than the reach: a second peak on it,
     // or one off its centre - not ground.
-    std::vector<bool> near(proposals.size(), false);
+    const std::vector<bool> near = within_reach(placed, ground.labels, meta.object_metres,
+                                                ground.metres_x, ground.metres_y);
     for (std::size_t p = 0; p < proposals.size(); ++p) {
-      for (const Point& label : ground.labels) {
-        const double dx = (placed[p].x - label.x) * ground.metres_x;
-        const double dy = (placed[p].y - label.y) * ground.metres_y;
-        near[p] = near[p] || std::sqrt(dx * dx + dy * dy) <= meta.object_metres;
-      }
       if (found[p] < 0 && near[p]) {
         result.near_objects += 1;
       }

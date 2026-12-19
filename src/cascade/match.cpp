@@ -34,6 +34,23 @@ std::vector<std::int64_t> match(std::span<const Proposal> proposals, std::span<c
   return found;
 }
 
+std::vector<bool> within_reach(std::span<const Proposal> proposals,
+                               std::span<const Point> objects, double reach, double metres_x,
+                               double metres_y) {
+  std::vector<bool> near(proposals.size(), false);
+  for (std::size_t p = 0; p < proposals.size(); ++p) {
+    for (const Point& object : objects) {
+      const double dx = (proposals[p].x - object.x) * metres_x;
+      const double dy = (proposals[p].y - object.y) * metres_y;
+      if (std::sqrt(dx * dx + dy * dy) <= reach) {
+        near[p] = true;
+        break;
+      }
+    }
+  }
+  return near;
+}
+
 Evaluation evaluate(std::span<const Matched> images, double recall_target) {
   Evaluation result;
   result.images = static_cast<std::int64_t>(images.size());

@@ -22,6 +22,12 @@ namespace mic::cascade {
 std::vector<std::int64_t> match(std::span<const Proposal> proposals, std::span<const Point> objects,
                                 double reach, double metres_x, double metres_y);
 
+// For each proposal, whether some object lies within reach of it on the
+// ground, measured as match measures, reach included; found or not.
+std::vector<bool> within_reach(std::span<const Proposal> proposals,
+                               std::span<const Point> objects, double reach, double metres_x,
+                               double metres_y);
+
 // One image's proposals once matched: their scores, and which found an object.
 struct Matched {
   std::vector<float> scores;

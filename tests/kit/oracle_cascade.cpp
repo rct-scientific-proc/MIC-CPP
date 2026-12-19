@@ -664,8 +664,32 @@ std::optional<double> threshold_for(const std::vector<CurvePoint>& points, doubl
 
 // ---- mining ---------------------------------------------------------------------------
 
+std::vector<std::size_t> thin(const std::vector<Proposal>& peaks, double metres_x,
+                              double metres_y, double radius, std::int64_t max_count) {
+  std::vector<std::size_t> taken;
+  for (std::size_t i = 0; i < peaks.size(); ++i) {
+    if (std::ssize(taken) >= max_count) {
+      break;
+    }
+    if (!peaks[i].in_image) {
+      continue;
+    }
+    bool near = false;
+    for (const std::size_t k : taken) {
+      const double dx = (peaks[i].x - peaks[k].x) * metres_x;
+      const double dy = (peaks[i].y - peaks[k].y) * metres_y;
+      near = near || (radius > 0.0 && std::sqrt(dx * dx + dy * dy) <= radius);
+    }
+    if (!near) {
+      taken.push_back(i);
+    }
+  }
+  return taken;
+}
+
 std::vector<MinedRow> mine(const std::vector<ImageRun>& images, double reach, double threshold,
-                           std::int64_t max_negatives, std::int32_t hard_negative) {
+                           std::int64_t max_negatives, double object_metres,
+                           std::int32_t hard_negative) {
   std::vector<MinedRow> rows;
   for (std::size_t n = 0; n < images.size(); ++n) {
     const ImageRun& image = images[n];
@@ -701,7 +725,17 @@ std::vector<MinedRow> mine(const std::vector<ImageRun>& images, double reach, do
         row.kind = 0;
         row.object = matched[i];
         rows.push_back(row);
-      } else if (negatives < max_negatives) {
+      } else {
+        // On an object, found or not: neither the object nor ground.
+        bool on_object = false;
+        for (const Object& object : image.objects) {
+          const double dx = (p.x - object.x) * image.metres_x;
+          const double dy = (p.y - object.y) * image.metres_y;
+          on_object = on_object || std::sqrt(dx * dx + dy * dy) <= object_metres;
+        }
+        if (on_object || negatives >= max_negatives) {
+          continue;
+        }
         ++negatives;
         row.label = hard_negative;
         row.gt = false;
