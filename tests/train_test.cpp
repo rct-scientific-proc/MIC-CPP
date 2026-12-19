@@ -1551,7 +1551,7 @@ struct TrainSplit {
     if (std::isinf(ratio)) {
       return negatives;
     }
-    return std::min(negatives, std::llround(ratio * static_cast<double>(genuine)));
+    return std::min<std::int64_t>(negatives, std::llround(ratio * static_cast<double>(genuine)));
   }
   [[nodiscard]] std::string draw(double ratio) const {
     return std::format("epoch draw: {} genuine + {} of {} hard negatives", genuine, budget(ratio),
