@@ -15,6 +15,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -23,6 +24,7 @@
 #include <fstream>
 #include <iostream>
 #include <numbers>
+#include <optional>
 #include <ostream>
 #include <span>
 #include <stdexcept>
@@ -174,7 +176,8 @@ std::string config_json(const TrainOptions& o) {
   j["object_metres"] = o.object_metres ? Json(*o.object_metres) : Json(nullptr);
   j["match_metres"] = o.match_metres ? Json(*o.match_metres) : Json(nullptr);
   j["suppress_metres"] = o.suppress_metres ? Json(*o.suppress_metres) : Json(nullptr);
-  j["split"] = o.split;
+  j["split"] = o.split ? Json(*o.split) : Json(nullptr);
+  j["ignore_group_splits"] = o.ignore_group_splits;
   j["seed"] = o.seed;
   j["epochs"] = o.epochs;
   j["batch_size"] = o.batch_size;
@@ -215,19 +218,52 @@ TrainResult run_detect_train(const TrainOptions& o, std::ostream& log) {
                                      project.images[order[i]].path));
     }
   }
-  require_image_files(project);
-  const std::vector<Split> drawn = assign_splits(n, o.split, o.seed);
-  std::vector<Split> split(n);
-  for (std::size_t i = 0; i < n; ++i) {
-    split[order[i]] = drawn[i];
+  // The project's own sets when it gives any: an image in no set has no part
+  // in the run. Else the images are dealt at random.
+  const bool by_group = project.gives_sets() && !o.ignore_group_splits;
+  if (by_group && o.split) {
+    throw std::invalid_argument(std::format(
+        "--split: {} says which of its groups train, validate and test (its group_splits); "
+        "leave --split out to follow it, or add --ignore-group-splits to deal the images at "
+        "random instead",
+        project.path));
+  }
+  const std::array<double, 3> shares = o.split.value_or(std::array<double, 3>{70.0, 15.0, 15.0});
+  std::vector<std::optional<Split>> split(n);
+  if (by_group) {
+    for (std::size_t i = 0; i < n; ++i) {
+      split[i] = project.images[i].set;
+    }
+  } else {
+    const std::vector<Split> drawn = assign_splits(n, shares, o.seed);
+    for (std::size_t i = 0; i < n; ++i) {
+      split[order[i]] = drawn[i];
+    }
+  }
+  {
+    std::vector<const ProjectImage*> used;
+    for (std::size_t i = 0; i < n; ++i) {
+      if (split[i]) {
+        used.push_back(&project.images[i]);
+      }
+    }
+    require_image_files(project.path, used);
   }
 
   TrainResult result;
   result.out_dir = o.out_dir;
+  result.by_group = by_group;
+  std::int64_t left_out_labels = 0;
   for (std::size_t i = 0; i < n; ++i) {
-    const auto s = static_cast<std::size_t>(split[i]);
+    const auto labels = static_cast<std::int64_t>(project.images[i].labels.size());
+    if (!split[i]) {
+      result.left_out += 1;
+      left_out_labels += labels;
+      continue;
+    }
+    const auto s = static_cast<std::size_t>(*split[i]);
     result.images[s] += 1;
-    result.objects[s] += static_cast<std::int64_t>(project.images[i].labels.size());
+    result.objects[s] += labels;
   }
   log << std::format("project: {}\n", project.path);
   log << std::format("  {} classes: {}\n", classes, [&] {
@@ -237,10 +273,36 @@ TrainResult run_detect_train(const TrainOptions& o, std::ostream& log) {
     }
     return names;
   }());
+  if (by_group) {
+    log << "  sets: by group, as the project's group_splits gives them\n";
+  } else if (project.gives_sets()) {
+    log << "  sets: dealt at random (--ignore-group-splits); the project's group_splits is not "
+           "followed\n";
+  }
   for (int s = 0; s < 3; ++s) {
     log << std::format("  {:<8}  {} images, {} labels\n", split_name(static_cast<Split>(s)),
                        result.images[static_cast<std::size_t>(s)],
                        result.objects[static_cast<std::size_t>(s)]);
+  }
+  if (result.left_out > 0) {
+    log << std::format("  {:<8}  {} images, {} labels: left out\n", "no set", result.left_out,
+                       left_out_labels);
+  }
+  if (!o.ignore_group_splits && !project.unread_group_splits.empty()) {
+    std::string names;
+    for (const std::string& name : project.unread_group_splits) {
+      names += (names.empty() ? "" : ", ") + name;
+    }
+    log << std::format("warning: group_splits: {} of its entries are not train, validate, test "
+                       "or none, and say nothing: {}\n",
+                       project.unread_group_splits.size(), names);
+  }
+  if (by_group && result.images[static_cast<std::size_t>(Split::train)] == 0) {
+    throw ProjectError(std::format(
+        "{}: no image trains: its group_splits gives the train set to no group with an image "
+        "in it (give a group Train in GeoLabeller, or deal the images at random with "
+        "--ignore-group-splits)",
+        project.path));
   }
   if (project.rejected() > 0 || project.unknown() > 0) {
     log << std::format("  left out: {} rejected labels, {} of classes the project does not list\n",
@@ -257,18 +319,24 @@ TrainResult run_detect_train(const TrainOptions& o, std::ostream& log) {
   std::vector<std::optional<GroundImage>> ground(n);
   std::int64_t bands = 0;
   std::string bands_from;
+  // The test images are read by a dry run alone; those in no set never.
+  const auto is_read = [&](std::size_t i) {
+    return split[i] && (o.dry_run || *split[i] != Split::test);
+  };
   std::vector<const ProjectImage*> wanted;
   for (std::size_t i = 0; i < n; ++i) {
-    if (o.dry_run || split[i] != Split::test) {
+    if (is_read(i)) {
       wanted.push_back(&project.images[i]);
     }
   }
+  const std::size_t to_read = wanted.size();
+  std::size_t reading = 0;
   GroundImageLoader loader(std::move(wanted), o.metres, o.pixels, o.gsd);
   for (std::size_t i = 0; i < n; ++i) {
-    if (!o.dry_run && split[i] == Split::test) {
+    if (!is_read(i)) {
       continue;
     }
-    progress.show(std::format("  reading images {}/{}", i + 1, n));
+    progress.show(std::format("  reading images {}/{}", ++reading, to_read));
     ground[i] = loader.next();
     const std::int64_t have = ground[i]->bytes.channels;
     if (bands == 0) {
@@ -328,8 +396,13 @@ TrainResult run_detect_train(const TrainOptions& o, std::ostream& log) {
                      tiles_per_epoch, o.tile, steps_per_epoch);
   if (o.dry_run) {
     for (std::size_t i = 0; i < n; ++i) {
+      if (!split[i]) {
+        log << std::format("  {:<8}  {}  left out, {} labels\n", "no set",
+                           project.images[i].path, project.images[i].labels.size());
+        continue;
+      }
       const GroundImage& g = *ground[i];
-      log << std::format("  {:<8}  {}  {} x {} -> {} x {}, {} labels\n", split_name(split[i]),
+      log << std::format("  {:<8}  {}  {} x {} -> {} x {}, {} labels\n", split_name(*split[i]),
                          project.images[i].path, g.width, g.height, g.bytes.width,
                          g.bytes.height, g.points.size());
     }
@@ -391,12 +464,16 @@ TrainResult run_detect_train(const TrainOptions& o, std::ostream& log) {
   {
     Json splits;
     splits["project"] = project.path;
+    // Where the splits come from: the project's group_splits, or dealt by
+    // the seed in these shares. "none": in no set, and left out.
+    splits["sets"] = by_group ? "group_splits" : "dealt";
     splits["seed"] = o.seed;
-    splits["shares"] = o.split;
+    splits["shares"] = by_group ? Json(nullptr) : Json(shares);
     Json list = Json::array();
     for (std::size_t i = 0; i < n; ++i) {
       list.push_back({{"path", project.images[i].path},
-                      {"split", split_name(split[i])},
+                      {"group", project.images[i].group},
+                      {"split", split[i] ? split_name(*split[i]) : "none"},
                       {"labels", project.images[i].labels.size()}});
     }
     splits["images"] = std::move(list);
@@ -424,7 +501,9 @@ TrainResult run_detect_train(const TrainOptions& o, std::ostream& log) {
   meta.max_proposals = o.max_proposals;
   meta.config = config;
   for (std::size_t i = 0; i < n; ++i) {
-    meta.splits.emplace_back(project.images[i].path, split[i]);
+    if (split[i]) {
+      meta.splits.emplace_back(project.images[i].path, *split[i]);
+    }
   }
 
   // ---- the epochs ---------------------------------------------------------------------

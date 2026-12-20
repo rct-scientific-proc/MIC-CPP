@@ -20,7 +20,7 @@ namespace mic::app {
 // where it is from add_cascade_commands until run_cascade_command returns.
 struct CascadeCommands {
   cascade::TrainOptions train;
-  std::string train_split = "70,15,15";
+  std::string train_split;  // --split as given; empty when it is not
   cascade::MineOptions mine;
   std::string mine_new_split;
   cascade::DetectOptions detect;

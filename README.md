@@ -107,7 +107,11 @@ uses two networks instead: a detector that marks where it thinks an object's
 centre is, tuned to miss as few as it can, and a classifier - `mic train`,
 unchanged - that accepts or rejects a chip cut round each mark. Both learn
 from a GeoLabeller project whose images are fully labelled with points
-([docs/cascade.md](docs/cascade.md)).
+([docs/cascade.md](docs/cascade.md)). Which images train, validate and test
+is the project's to say: groups given a set in GeoLabeller (Train, Validate,
+Test) are followed, and images in no set are left out. A project that names
+no set has its images dealt 70/15/15 at random
+([Splits](docs/cascade.md#splits)).
 
 ## Documentation
 

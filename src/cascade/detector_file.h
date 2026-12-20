@@ -12,6 +12,7 @@
 #include "ckpt/checkpoint.h"
 #include "engine/detector.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -55,6 +56,30 @@ struct DetectorFile {
   DetectorMeta meta;
   std::vector<ckpt::Array> model;
 };
+
+// Where each image of a project goes once a detector is trained, for mining
+// and for detection by split (cascade.md, "Splits"). The lists hold indices
+// into the project's images.
+struct ImageSplits {
+  // By image. None: it has no part - it is in no set, or nothing says.
+  std::vector<std::optional<Split>> split;
+  std::vector<std::size_t> in_no_set;   // left out: the project puts them in no set
+  std::vector<std::size_t> by_project;  // not in the detector's file: the project's set
+  std::vector<std::size_t> moved;  // the project's set is not the detector's, which is kept
+  std::vector<std::size_t> unnamed;  // nothing says where they go
+
+  // Lines for the person about the first three lists; empty when they are.
+  [[nodiscard]] std::string notes(const Project& project, const std::string& detector) const;
+};
+
+// An image the project's group_splits puts in no set is left out. Any other
+// takes the split the detector's file gives it: what the detector was trained
+// with stands, whatever the project says now. One the file does not name
+// takes the project's set, or - of a project that gives no sets - new_split,
+// when there is one. With use_group_splits false the project's sets have no
+// say, as when it gives none.
+ImageSplits image_splits(const Project& project, const DetectorMeta& meta, bool use_group_splits,
+                         std::optional<Split> new_split);
 
 // Writes through a temporary file, as checkpoints are written.
 void save_detector(const DetectorFile& file, const std::string& path);

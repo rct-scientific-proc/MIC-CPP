@@ -1,7 +1,8 @@
 // The detection cascade's rules (cascade.md), each against what the kit's
 // oracle (tests/kit/oracle_cascade.cpp) made of the same inputs: how a
-// GeoLabeller project is read, the ground an image covers and the size it is
-// resampled to, the stretch to bytes, the splits, the Gaussian radius, chips,
+// GeoLabeller project is read, the set its group_splits gives each image, the
+// ground an image covers and the size it is resampled to, the stretch to
+// bytes, the splits, the Gaussian radius, chips,
 // the detector's targets, proposals and their thinning, matching and the
 // numbers over every threshold, and the rows mining makes.
 //
@@ -13,6 +14,7 @@
 // Positions and pixel values must match exactly - the oracle works them out
 // in the same order of operations - except where a sum is involved, which
 // must match to rounding.
+#include "cascade/detector_file.h"
 #include "cascade/ground.h"
 #include "cascade/heatmap.h"
 #include "cascade/match.h"
@@ -134,6 +136,11 @@ void check_project(const fs::path& fixtures, const std::string& key, const Json&
   const cascade::Project project = cascade::read_project(to_utf8(file), dirs);
   expect(project.classes == spec.at("classes").get<std::vector<std::string>>(),
          key + ": the classes");
+  // A project without group_splits gives no sets, and no image is in one.
+  expect(!project.gives_sets() && project.group_splits.empty() &&
+             std::none_of(project.images.begin(), project.images.end(),
+                          [](const cascade::ProjectImage& image) { return image.set.has_value(); }),
+         key + ": no sets by group");
   const Json& images = spec.at("images");
   expect(project.images.size() == images.size(),
          std::format("{}: {} images, expected {}", key, project.images.size(), images.size()));
@@ -360,6 +367,208 @@ void check_refusals(const fs::path& fixtures, const Json& refusals) {
     expect_error<cascade::ProjectError>(
         [&] { (void)cascade::run_detect_train(options, log); },
         refusal.at("names").get<std::string>(), refusal.at("why").get<std::string>());
+  }
+}
+
+// ---- sets by group ------------------------------------------------------------------------
+
+std::string set_text(const std::optional<cascade::Split>& set) {
+  return set ? cascade::split_name(*set) : "none";
+}
+
+std::optional<cascade::Split> set_named(const std::string& name) {
+  return name == "train"      ? std::optional(cascade::Split::train)
+         : name == "validate" ? std::optional(cascade::Split::validate)
+         : name == "test"     ? std::optional(cascade::Split::test)
+                              : std::nullopt;
+}
+
+// The kit's two projects with a group_splits: each image's set as the kit's
+// reading of GeoLabeller's rule has it, and the entries that say nothing.
+void check_sets(const fs::path& fixtures, const Json& sets) {
+  for (const auto& [key, spec] : sets.items()) {
+    const fs::path file = fixtures / to_path(spec.at("file").get<std::string>());
+    const cascade::Project project = cascade::read_project(to_utf8(file));
+    const Json& images = spec.at("images");
+    expect(project.images.size() == images.size(),
+           std::format("sets {}: {} images, expected {}", key, project.images.size(),
+                       images.size()));
+    for (std::size_t i = 0; i < project.images.size() && i < images.size(); ++i) {
+      const cascade::ProjectImage& image = project.images[i];
+      const Json& want = images[i];
+      const std::string group = want.at("group").is_string() ? want.at("group").get<std::string>()
+                                                              : std::string();
+      expect(image.path == want.at("path").get<std::string>() && image.group == group,
+             std::format("sets {} image {}: path '{}' and group '{}'", key, i, image.path,
+                         image.group));
+      expect(set_text(image.set) == want.at("set").get<std::string>(),
+             std::format("sets {} image {} in group {}: {}, expected {}", key, i,
+                         want.at("group").dump(), set_text(image.set),
+                         want.at("set").get<std::string>()));
+    }
+    // The entries: each that is one of the four words, as written; the rest
+    // passed over and named.
+    std::size_t words = 0;
+    for (const auto& [group, value] : spec.at("group_splits").items()) {
+      const bool word = value.is_string() &&
+                        (value == "train" || value == "validate" || value == "test" ||
+                         value == "none");
+      if (!word) {
+        expect(!project.group_splits.contains(group),
+               std::format("sets {}: the entry of '{}' says nothing", key, group));
+        continue;
+      }
+      ++words;
+      const auto found = project.group_splits.find(group);
+      expect(found != project.group_splits.end() &&
+                 found->second == set_named(value.get<std::string>()),
+             std::format("sets {}: the entry of '{}' is {}", key, group, value.dump()));
+    }
+    expect(project.group_splits.size() == words,
+           std::format("sets {}: {} entries read, expected {}", key, project.group_splits.size(),
+                       words));
+    std::vector<std::string> unread = project.unread_group_splits;
+    std::sort(unread.begin(), unread.end());
+    auto want_unread = spec.at("unread").get<std::vector<std::string>>();
+    std::sort(want_unread.begin(), want_unread.end());
+    expect(unread == want_unread, std::format("sets {}: the entries that say nothing", key));
+    expect(project.gives_sets(), std::format("sets {}: the project gives sets", key));
+  }
+
+  // The rule by itself.
+  using cascade::Split;
+  const cascade::GroupSplits splits{{"a", Split::train}, {"a/b", std::nullopt}};
+  expect(cascade::set_of_group(splits, "a") == Split::train &&
+             cascade::set_of_group(splits, "a/c/d") == Split::train &&
+             !cascade::set_of_group(splits, "a/b") && !cascade::set_of_group(splits, "a/b/c") &&
+             !cascade::set_of_group(splits, "b") && !cascade::set_of_group(splits, "") &&
+             !cascade::set_of_group(splits, "///") && !cascade::set_of_group({}, "a"),
+         "set_of_group: an entry, the group above, none, no entry, no group");
+  cascade::Project project;
+  expect(!project.gives_sets(), "a project with no group_splits gives no sets");
+  project.group_splits = {{"a", std::nullopt}};
+  expect(!project.gives_sets(), "a project whose group_splits says only none gives no sets");
+  project.group_splits = splits;
+  expect(project.gives_sets(), "a project whose group_splits names a set gives sets");
+}
+
+// detect-train on the kit's scenes in groups, as a dry run: the sets are the
+// project's, an image in no set has no part, and --split beside them is
+// refused until --ignore-group-splits says which is meant.
+void check_sets_dry_run(const fs::path& fixtures, const Json& spec) {
+  cascade::TrainOptions options;
+  options.project = to_utf8(fixtures / to_path(spec.at("file").get<std::string>()));
+  options.metres = 12.0;
+  options.pixels = 24;
+  options.tile = 128;
+  options.dry_run = true;
+  options.progress = false;
+  const Json& counts = spec.at("counts");
+  const auto count = [&](const char* set, const char* what) {
+    return counts.at(set).at(what).get<std::int64_t>();
+  };
+  {
+    std::ostringstream log;
+    const cascade::TrainResult result = cascade::run_detect_train(options, log);
+    expect(result.by_group && result.left_out == count("none", "images") &&
+               result.images == std::array<std::int64_t, 3>{count("train", "images"),
+                                                            count("validate", "images"),
+                                                            count("test", "images")} &&
+               result.objects == std::array<std::int64_t, 3>{count("train", "labels"),
+                                                             count("validate", "labels"),
+                                                             count("test", "labels")},
+           std::format("the scenes in groups: {} train, {} validate, {} test, {} left out",
+                       result.images[0], result.images[1], result.images[2], result.left_out));
+  }
+  options.split = std::array<double, 3>{70.0, 15.0, 15.0};
+  {
+    std::ostringstream log;
+    expect_error<std::invalid_argument>([&] { (void)cascade::run_detect_train(options, log); },
+                                        "--ignore-group-splits",
+                                        "--split beside a project's group_splits");
+  }
+  options.ignore_group_splits = true;
+  for (const Json& dealt : spec.at("dealt")) {
+    options.split = dealt.at("split").get<std::array<double, 3>>();
+    options.seed = dealt.at("seed").get<std::uint64_t>();
+    std::ostringstream log;
+    const cascade::TrainResult result = cascade::run_detect_train(options, log);
+    const Json& want = dealt.at("counts");
+    expect(!result.by_group && result.left_out == 0 &&
+               result.images == std::array<std::int64_t, 3>{want.at("train").get<std::int64_t>(),
+                                                            want.at("validate").get<std::int64_t>(),
+                                                            want.at("test").get<std::int64_t>()},
+           std::format("the scenes in groups, dealt at {} seed {}: {} train, {} validate, {} "
+                       "test",
+                       dealt.at("split").dump(), options.seed, result.images[0],
+                       result.images[1], result.images[2]));
+  }
+}
+
+// Where an image goes once a detector is trained: the project's "none"
+// first, then what the detector was trained with, then the project's set.
+void check_image_splits() {
+  using cascade::Split;
+  using Sets = std::vector<std::optional<Split>>;
+  using List = std::vector<std::size_t>;
+  cascade::Project project;
+  project.path = "p.geolabel";
+  const auto add = [&](const char* path, std::optional<Split> set) {
+    cascade::ProjectImage image;
+    image.path = path;
+    image.set = set;
+    project.images.push_back(image);
+  };
+  add("kept.tif", Split::train);      // 0: the detector's train, and the project's
+  add("moved.tif", Split::test);      // 1: the detector's train, the project's test
+  add("dropped.tif", std::nullopt);   // 2: the detector's validate, in no set of the project's
+  add("new.tif", Split::validate);    // 3: not the detector's, the project's validate
+  add("new_none.tif", std::nullopt);  // 4: not the detector's, in no set
+  project.group_splits = {{"g", Split::train}};
+  cascade::DetectorMeta meta;
+  meta.splits = {{"kept.tif", Split::train},
+                 {"moved.tif", Split::train},
+                 {"dropped.tif", Split::validate},
+                 {"gone.tif", Split::test}};
+  const std::optional<Split> none;
+
+  for (const std::optional<Split>& new_split : {none, std::optional(Split::test)}) {
+    const cascade::ImageSplits sets = cascade::image_splits(project, meta, true, new_split);
+    expect(sets.split == Sets{Split::train, Split::train, none, Split::validate, none} &&
+               sets.in_no_set == List{2, 4} && sets.by_project == List{3} &&
+               sets.moved == List{1} && sets.unnamed.empty(),
+           std::format("image_splits by group{}", new_split ? ", a new split given" : ""));
+    const std::string notes = sets.notes(project, "det.h5");
+    expect(notes.find("left out: 2 of 5\n") != std::string::npos &&
+               notes.find("images det.h5 was not trained with, in the set the project gives "
+                          "their group: 1\n") != std::string::npos &&
+               notes.find("another set than det.h5 was trained with: 1.") != std::string::npos &&
+               notes.find("moved.tif: train, the project says test") != std::string::npos &&
+               notes.find("kept.tif") == std::string::npos,
+           "image_splits by group: the notes: " + notes);
+  }
+  // Without the project's sets - not asked for, or not given - the detector's
+  // file alone says, and the new split for what it does not name.
+  for (int pass = 0; pass < 3; ++pass) {
+    cascade::Project plain = project;
+    if (pass == 1) {
+      plain.group_splits.clear();
+    } else if (pass == 2) {
+      plain.group_splits = {{"g", none}};  // "none" alone gives no sets
+    }
+    const bool use = pass != 0;
+    const std::string what = std::format("image_splits without sets (pass {})", pass);
+    const cascade::ImageSplits refused = cascade::image_splits(plain, meta, use, none);
+    expect(refused.split == Sets{Split::train, Split::train, Split::validate, none, none} &&
+               refused.unnamed == List{3, 4} && refused.in_no_set.empty() &&
+               refused.by_project.empty() && refused.moved.empty() &&
+               refused.notes(plain, "det.h5").empty(),
+           what + ": the images the detector does not name");
+    const cascade::ImageSplits placed = cascade::image_splits(plain, meta, use, Split::test);
+    expect(placed.split ==
+                   Sets{Split::train, Split::train, Split::validate, Split::test, Split::test} &&
+               placed.unnamed.empty() && placed.in_no_set.empty() && placed.moved.empty(),
+           what + ": the new split");
   }
 }
 
@@ -976,6 +1185,9 @@ int main(int argc, char** argv) {
     }
     check_loader(fixtures, cases.at("projects").at("learn"));
     check_refusals(fixtures, cases.at("refusals"));
+    check_sets(fixtures, cases.at("sets"));
+    check_sets_dry_run(fixtures, cases.at("sets").at("scenes"));
+    check_image_splits();
     check_stretch(fixtures, h5, cases.at("stretch"));
     check_stretch_shortcuts();
     check_tiles();

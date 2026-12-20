@@ -5,7 +5,9 @@
 // mic reads, and that the classifier removes most of the detector's false
 // alarms while keeping most of what it finds. Then what the commands find
 // out before their long pass rather than after it: an output path that
-// cannot be made, an image that is not there.
+// cannot be made, an image that is not there. Last the kit's scenes in
+// groups, whose project says which of them train, validate and test
+// (group_splits): the three commands follow it.
 //
 //   mic_cascade_cli_test <fixtures>
 //
@@ -291,7 +293,14 @@ bool rounded(double value, double places) {
   return std::abs(scaled - std::round(scaled)) < 1e-6;
 }
 
-void check_pipeline(const fs::path& fixtures, const Json& cases, const fs::path& scratch) {
+// The detector and the classifier check_pipeline trained, for the checks after it.
+struct Trained {
+  std::string detector;    // of the learn project, its images dealt 70,15,15 at seed 0
+  std::string classifier;  // its checkpoint
+};
+
+std::optional<Trained> check_pipeline(const fs::path& fixtures, const Json& cases,
+                                      const fs::path& scratch) {
   const Json& learn = cases.at("projects").at("learn");
   const std::string project = to_utf8(fixtures / learn.at("file").get<std::string>());
   const fs::path detector_dir = scratch / "detector";
@@ -310,7 +319,7 @@ void check_pipeline(const fs::path& fixtures, const Json& cases, const fs::path&
                                     "--out-dir", to_utf8(detector_dir)}));
   std::cout << std::format("detect-train: {:.1f} s\n", seconds(start));
   if (!ran("detect-train", trained)) {
-    return;
+    return std::nullopt;
   }
   for (const char* name : {"detector.h5", "detector_last.h5", "metrics.csv", "splits.json",
                            "config.json"}) {
@@ -384,7 +393,7 @@ void check_pipeline(const fs::path& fixtures, const Json& cases, const fs::path&
       run_mic(args({"detect-mine", project, "--detector", detector, "--out", chips}));
   std::cout << std::format("detect-mine: {:.1f} s\n", seconds(start));
   if (!ran("detect-mine", mined)) {
-    return;
+    return std::nullopt;
   }
   {
     // The dataset and nothing else: not the file it is written under, nor
@@ -454,7 +463,7 @@ void check_pipeline(const fs::path& fixtures, const Json& cases, const fs::path&
        "--augment", "vflip", "--augment", "rot90", "--out-dir", to_utf8(classifier)}));
   std::cout << std::format("train: {:.1f} s\n", seconds(start));
   if (!ran("train on the mined chips", classified)) {
-    return;
+    return std::nullopt;
   }
   const Json result = Json::parse(read_text(classifier / "result.json"));
   expect(result.at("recall").get<double>() >= 0.9,
@@ -508,7 +517,7 @@ void check_pipeline(const fs::path& fixtures, const Json& cases, const fs::path&
   const auto floor = run_detect("detect at the floor", scratch / "floor.json",
                                 {"--threshold", "0.05"});
   if (!own || !floor) {
-    return;
+    return std::nullopt;
   }
   const DetectNumbers* both = &own->second;
   expect(own->second.false_alarms <= own->first.false_alarms,
@@ -637,6 +646,386 @@ void check_pipeline(const fs::path& fixtures, const Json& cases, const fs::path&
     expect(!fs::exists(out.parent_path()),
            "detect-mine stopped at a file that is no image left its folder or files behind");
   }
+  return Trained{detector, checkpoint};
+}
+
+// ---- sets by group ------------------------------------------------------------------
+
+// The line a dry run gives an image that is in a set, up to its sizes.
+std::string image_line(const std::string& set, const std::string& path) {
+  return std::format("  {:<8}  {}  ", set, path);
+}
+
+// The kit's scenes in groups (cascade_cases.json, "sets"): detect-train takes
+// each image's set from the project's group_splits and leaves out the ones in
+// no set; detect-mine and detect --split follow the detector's file and then
+// the project.
+void check_group_sets(const fs::path& fixtures, const Json& cases, const fs::path& scratch,
+                      const Trained& learnt) {
+  const Json& spec = cases.at("sets").at("scenes");
+  const fs::path file = fixtures / spec.at("file").get<std::string>();
+  const std::string project = to_utf8(file);
+  const Json document = Json::parse(read_text(file));
+  const Json& images = spec.at("images");
+  const Json& counts = spec.at("counts");
+  const std::size_t n = images.size();
+  const std::vector<std::string> ground{"--metres", "12", "--pixels", "24", "--dry-run",
+                                        "--no-progress"};
+  const auto count = [&](const char* set, const char* what) {
+    return counts.at(set).at(what).get<std::int64_t>();
+  };
+  const auto set_of = [&](std::size_t i) { return images[i].at("set").get<std::string>(); };
+  const auto path_of = [&](std::size_t i) { return images[i].at("path").get<std::string>(); };
+  // Each image's split when the images are dealt instead.
+  const auto dealt = [&](const std::vector<double>& shares, std::int64_t seed) {
+    for (const Json& d : spec.at("dealt")) {
+      if (d.at("seed").get<std::int64_t>() == seed &&
+          d.at("split").get<std::vector<double>>() == shares) {
+        return d.at("expected").get<std::vector<std::string>>();
+      }
+    }
+    return std::vector<std::string>();
+  };
+  const std::vector<std::string> dealt_0 = dealt({70, 15, 15}, 0);
+  const std::vector<std::string> dealt_7 = dealt({50, 25, 25}, 7);
+  if (dealt_0.size() != n || dealt_7.size() != n) {
+    fail("the cases do not say how the scenes in groups are dealt");
+    return;
+  }
+  const auto expect_dealt = [&](const std::string& label, const Run& done,
+                                const std::vector<std::string>& want) {
+    if (!ran(label, done)) {
+      return;
+    }
+    bool every = true;
+    for (std::size_t i = 0; i < n; ++i) {
+      every = every && contains(done.out, image_line(want[i], path_of(i)));
+    }
+    expect(every && !contains(done.out, "no set") && !contains(done.out, "sets: by group"),
+           label + ": the images are not dealt as the cases have them: " +
+               trimmed(done.out).substr(0, 600));
+  };
+
+  // ---- a dry run: the sets are the project's, and said to be
+  const Run dry = run_mic(args({"detect-train", project}, ground));
+  if (ran("the scenes in groups, dry", dry)) {
+    expect(contains(dry.out, "sets: by group, as the project's group_splits gives them"),
+           "the scenes in groups: no line saying where the sets come from");
+    for (const char* set : {"train", "validate", "test"}) {
+      const std::string line = std::format("  {:<8}  {} images, {} labels\n", set,
+                                           count(set, "images"), count(set, "labels"));
+      expect(contains(dry.out, line), "the scenes in groups: no line '" + trimmed(line) + "'");
+    }
+    expect(contains(dry.out, std::format("  no set    {} images, {} labels: left out",
+                                         count("none", "images"), count("none", "labels"))),
+           "the scenes in groups: the images in no set are not counted");
+    bool named = contains(dry.out, std::format("warning: group_splits: {} of its entries",
+                                               spec.at("unread").size()));
+    for (const Json& group : spec.at("unread")) {
+      named = named && contains(dry.out, group.get<std::string>());
+    }
+    expect(named, "the scenes in groups: the entries that say nothing are not named");
+    for (std::size_t i = 0; i < n; ++i) {
+      const std::string line =
+          set_of(i) == "none"
+              ? std::format("  no set    {}  left out, {} labels", path_of(i),
+                            images[i].at("labels").get<std::int64_t>())
+              : image_line(set_of(i), path_of(i));
+      expect(contains(dry.out, line),
+             std::format("the scenes in groups: image {} is not listed as '{}'", i, line));
+    }
+  }
+
+  // ---- --split beside the project's sets is one or the other
+  {
+    const Run refused = run_mic(args({"detect-train", project, "--split", "70,15,15"}, ground));
+    expect_refusal("--split beside group_splits", refused, "--ignore-group-splits");
+    expect(contains(refused.err, "group_splits") && !contains(refused.out, "dry run"),
+           "--split beside group_splits: " + trimmed(refused.err));
+  }
+  {
+    const Run random = run_mic(args({"detect-train", project, "--ignore-group-splits"}, ground));
+    expect_dealt("the scenes in groups, dealt", random, dealt_0);
+    expect(contains(random.out, "sets: dealt at random (--ignore-group-splits)"),
+           "the scenes in groups, dealt: not said");
+    expect_dealt("the scenes in groups, dealt 50,25,25 at seed 7",
+                 run_mic(args({"detect-train", project, "--ignore-group-splits", "--split",
+                               "50,25,25", "--seed", "7"},
+                              ground)),
+                 dealt_7);
+  }
+
+  // ---- a group_splits that gives no set: as a project without one
+  const auto variant = [&](const std::string& name, const Json& changed) {
+    const fs::path out = scratch / "sets" / name / "sets.geolabel";
+    write_text(out, changed.dump(1));
+    return to_utf8(out);
+  };
+  {
+    Json listed = document;
+    listed["group_splits"] = Json::array({"train"});  // not an object
+    const Run plain = run_mic(args({"detect-train", variant("listed", listed)}, ground));
+    expect_dealt("a group_splits that is a list", plain, dealt_0);
+    expect(!contains(plain.out, "warning:") && !contains(plain.out, "sets:"),
+           "a group_splits that is a list: something is said of it");
+
+    Json capital = document;
+    capital["group_splits"] = {{"survey", "Train"}, {"wrecks", "none"}};
+    const Run warned = run_mic(args({"detect-train", variant("capital", capital)}, ground));
+    expect_dealt("a group_splits with no word of the three", warned, dealt_0);
+    expect(contains(warned.out, "warning: group_splits: 1 of its entries") &&
+               contains(warned.out, "say nothing: survey"),
+           "a group_splits with no word of the three: no warning naming the entry");
+  }
+  // ---- no group trains
+  {
+    Json no_train = document;
+    no_train["group_splits"] = {{"survey/north", "validate"}, {"wrecks", "test"}};
+    const Run refused = run_mic(args({"detect-train", variant("no_train", no_train)}, ground));
+    expect_refusal("group_splits with no train group", refused, "no image trains");
+    expect(contains(refused.err, "--ignore-group-splits"),
+           "group_splits with no train group: the refusal does not say what to do");
+  }
+  // ---- an image in no set need not be there; dealt, it must
+  {
+    Json holed = document;
+    std::int64_t gone = 0;
+    for (std::size_t i = 0; i < n; ++i) {
+      if (set_of(i) == "none") {
+        holed["images"][i]["path"] = std::format("nowhere/gone_{}.tif", i);
+        ++gone;
+      }
+    }
+    const std::string holed_file = variant("holed", holed);
+    const Run fine = run_mic(args({"detect-train", holed_file}, ground));
+    if (ran("images in no set that are not there", fine)) {
+      expect(contains(fine.out, std::format("  no set    {} images", gone)) &&
+                 contains(fine.out, "dry run: stopping before training"),
+             "images in no set that are not there: the dry run does not finish");
+    }
+    expect_refusal("images that are not there, dealt",
+                   run_mic(args({"detect-train", holed_file, "--ignore-group-splits"}, ground)),
+                   std::format("{} of its images are not where it says", gone));
+  }
+
+  // ---- trained: the outputs say where the sets come from
+  const fs::path detector_dir = scratch / "sets" / "detector";
+  const std::string detector = to_utf8(detector_dir / "detector.h5");
+  const Run trained = run_mic(args({"detect-train", project, "--metres", "12", "--pixels", "24",
+                                    "--object-metres", "8", "--tile", "128", "--arch", "tiny",
+                                    "--no-pretrained", "--epochs", "2", "--batch-size", "4",
+                                    "--out-dir", to_utf8(detector_dir)}));
+  if (!ran("detect-train on the scenes in groups", trained)) {
+    return;
+  }
+  {
+    const Json splits = Json::parse(read_text(detector_dir / "splits.json"));
+    expect(splits.at("sets") == "group_splits" && splits.at("shares").is_null(),
+           "splits.json of the scenes in groups: where the sets come from");
+    const Json& listed = splits.at("images");
+    expect(listed.size() == n, "splits.json of the scenes in groups: every image");
+    for (std::size_t i = 0; i < listed.size() && i < n; ++i) {
+      expect(listed[i].at("path") == images[i].at("path") &&
+                 listed[i].at("split").get<std::string>() == set_of(i),
+             std::format("splits.json of the scenes in groups: image {} in {}, expected {}", i,
+                         listed[i].at("split").dump(), set_of(i)));
+    }
+    const Json config = Json::parse(read_text(detector_dir / "config.json"));
+    expect(config.at("split").is_null() && config.at("ignore_group_splits") == false,
+           "config.json of the scenes in groups: no shares, the project's sets followed");
+    // The detector's file names the images in a set, and no other.
+    const cascade::DetectorMeta meta = cascade::load_detector(detector, false).meta;
+    std::vector<std::pair<std::string, std::string>> got;
+    for (const auto& [path, split] : meta.splits) {
+      got.emplace_back(path, cascade::split_name(split));
+    }
+    std::vector<std::pair<std::string, std::string>> want;
+    for (std::size_t i = 0; i < n; ++i) {
+      if (set_of(i) != "none") {
+        want.emplace_back(path_of(i), set_of(i));
+      }
+    }
+    expect(got == want, std::format("the detector's file of the scenes in groups: {} images, "
+                                    "expected the {} in a set",
+                                    got.size(), want.size()));
+  }
+
+  // The rows of a mined dataset, as (source image, split) with how many.
+  struct Mined {
+    std::vector<std::int64_t> rows;        // by image
+    std::vector<std::int64_t> objects;     // by image: rows that are a labelled object
+    std::vector<std::set<int>> splits;     // by image: the splits its rows carry
+  };
+  const auto read_mined = [&](const std::string& chips) {
+    Mined mined{std::vector<std::int64_t>(n, 0), std::vector<std::int64_t>(n, 0),
+                std::vector<std::set<int>>(n)};
+    h5::quiet_errors();
+    const h5::File h5 = h5::open_file(chips);
+    const auto kind = read_array<std::uint8_t>(h5, "kind", H5T_NATIVE_UINT8);
+    const auto split = read_array<std::uint8_t>(h5, "split", H5T_NATIVE_UINT8);
+    const auto source = read_array<std::int32_t>(h5, "source_index", H5T_NATIVE_INT32);
+    for (std::size_t r = 0; r < source.size() && r < split.size() && r < kind.size(); ++r) {
+      const auto i = static_cast<std::size_t>(source[r]);
+      if (source[r] < 0 || i >= n) {
+        fail(std::format("{}: row {} is of image {}", chips, r, source[r]));
+        continue;
+      }
+      mined.rows[i] += 1;
+      mined.objects[i] += kind[r] == 1 ? 0 : 1;
+      mined.splits[i].insert(split[r]);
+    }
+    return mined;
+  };
+  const auto split_number = [](const std::string& name) {
+    return name == "train" ? 0 : name == "validate" ? 1 : 2;
+  };
+
+  // ---- detect-mine: the images in a set, each row in its image's set
+  {
+    const std::string chips = to_utf8(scratch / "sets" / "mined" / "chips.h5");
+    const Run mined =
+        run_mic(args({"detect-mine", project, "--detector", detector, "--out", chips}));
+    if (ran("detect-mine on the scenes in groups", mined)) {
+      expect(contains(mined.out, std::format("images in no set (the project's group_splits), "
+                                             "left out: {} of {}\n",
+                                             count("none", "images"), n)) &&
+                 !contains(mined.out, "note:"),
+             "detect-mine on the scenes in groups: the images left out are not counted: " +
+                 trimmed(mined.out));
+      const Mined rows = read_mined(chips);
+      for (std::size_t i = 0; i < n; ++i) {
+        const auto labels = images[i].at("labels").get<std::int64_t>();
+        if (set_of(i) == "none") {
+          expect(rows.rows[i] == 0,
+                 std::format("detect-mine: {} rows of image {}, which is in no set",
+                             rows.rows[i], i));
+        } else {
+          expect(rows.objects[i] == labels &&
+                     rows.splits[i] == std::set<int>{split_number(set_of(i))},
+                 std::format("detect-mine: image {}: {} of its {} objects, in {} splits", i,
+                             rows.objects[i], labels, rows.splits[i].size()));
+        }
+      }
+    }
+  }
+
+  // ---- the project changed after the detector was trained: an image the
+  // detector trained on keeps its split whatever group it is moved to, and
+  // one that was in no set takes the set its group is given now.
+  std::size_t moved = n;
+  std::size_t added = n;
+  for (std::size_t i = 0; i < n; ++i) {
+    if (images[i].at("group") == "survey") {
+      moved = i;
+    } else if (images[i].at("group") == "survey/north/rejects") {
+      added = i;
+    }
+  }
+  if (moved == n || added == n) {
+    fail("the scenes in groups: no image in survey, or none in survey/north/rejects");
+  } else {
+    Json later = document;
+    later["images"][moved]["group"] = "wrecks";                // train -> test
+    later["group_splits"]["survey/north/rejects"] = "validate";  // none -> validate
+    const std::string later_file = variant("later", later);
+    const std::string chips = to_utf8(scratch / "sets" / "later_mined" / "chips.h5");
+    const Run mined = run_mic(args({"detect-mine", later_file, "--detector", detector,
+                                    "--new-split", "test", "--out", chips}));
+    if (ran("detect-mine after the groups changed", mined)) {
+      expect(contains(mined.out, std::format("another set than {} was trained with: 1.",
+                                             detector)) &&
+                 contains(mined.out, path_of(moved) + ": train, the project says test") &&
+                 contains(mined.out, std::format("images {} was not trained with, in the set "
+                                                 "the project gives their group: 1\n",
+                                                 detector)) &&
+                 contains(mined.out, "--new-split is not used") &&
+                 contains(mined.out, std::format("left out: {} of {}\n",
+                                                 count("none", "images") - 1, n)),
+             "detect-mine after the groups changed: " + trimmed(mined.out));
+      const Mined rows = read_mined(chips);
+      expect(rows.splits[moved] == std::set<int>{0} && rows.splits[added] == std::set<int>{1} &&
+                 rows.objects[added] == images[added].at("labels").get<std::int64_t>(),
+             "detect-mine after the groups changed: the moved image keeps train, the added one "
+             "validates");
+    }
+  }
+
+  // ---- detect --split: the images of the set
+  const auto detect_split = [&](const std::string& label, const std::string& detector_file,
+                                const std::string& split,
+                                const std::vector<std::string>& more) -> std::optional<Run> {
+    const Run done = run_mic(args(
+        args({"detect", "--detector", detector_file, "--classifier", learnt.classifier,
+              "--project", project, "--split", split, "--out",
+              to_utf8(scratch / "sets" / "detections.json")},
+             more)));
+    return ran(label, done) ? std::optional(done) : std::nullopt;
+  };
+  const auto objects_of = [&](const Run& done) {
+    const auto found = numbers(done.out, "detector");
+    return found ? found->objects : -1;
+  };
+  if (const auto done = detect_split("detect --split test on the scenes in groups", detector,
+                                     "test", {})) {
+    expect(contains(done->out, std::format("\n{} images:", count("test", "images"))) &&
+               objects_of(*done) == count("test", "labels"),
+           "detect --split test on the scenes in groups: " + trimmed(done->out));
+  }
+  // The learn project's detector was trained on the same images, dealt: its
+  // split stands for the ones the project still has in a set, and the ones
+  // the project puts in no set are in no split.
+  {
+    std::int64_t differing = 0;
+    for (std::size_t i = 0; i < n; ++i) {
+      differing += set_of(i) != "none" && dealt_0[i] != set_of(i) ? 1 : 0;
+    }
+    bool told_apart = false;  // some split loses an image to "none"
+    for (const std::string split : {"train", "validate", "test"}) {
+      std::int64_t in_set = 0;
+      std::int64_t in_set_labels = 0;
+      std::int64_t every = 0;
+      std::int64_t every_labels = 0;
+      for (std::size_t i = 0; i < n; ++i) {
+        if (dealt_0[i] != split) {
+          continue;
+        }
+        const auto labels = images[i].at("labels").get<std::int64_t>();
+        every += 1;
+        every_labels += labels;
+        if (set_of(i) != "none") {
+          in_set += 1;
+          in_set_labels += labels;
+        }
+      }
+      told_apart = told_apart || in_set != every;
+      const std::string label =
+          std::format("detect --split {} with a detector of dealt images", split);
+      if (in_set == 0) {
+        // Each of the split's images is in no set now.
+        const Run refused = run_mic(args({"detect", "--detector", learnt.detector, "--classifier",
+                                          learnt.classifier, "--project", project, "--split",
+                                          split, "--out",
+                                          to_utf8(scratch / "sets" / "never.json")}));
+        expect_refusal(label, refused, std::format("no image in the {} split", split));
+        expect(contains(refused.err, "group_splits"), label + ": " + trimmed(refused.err));
+      } else if (const auto done = detect_split(label, learnt.detector, split, {})) {
+        expect(contains(done->out, std::format("\n{} images:", in_set)) &&
+                   objects_of(*done) == in_set_labels &&
+                   contains(done->out, std::format("another set than {} was trained with: {}.",
+                                                   learnt.detector, differing)),
+               label + ": " + trimmed(done->out));
+      }
+      if (const auto done = detect_split(label + ", --ignore-group-splits", learnt.detector,
+                                         split, {"--ignore-group-splits"})) {
+        expect(contains(done->out, std::format("\n{} images:", every)) &&
+                   objects_of(*done) == every_labels && !contains(done->out, "note:") &&
+                   !contains(done->out, "in no set"),
+               label + ", --ignore-group-splits: " + trimmed(done->out));
+      }
+    }
+    expect(told_apart, "the scenes in groups: no image in no set was dealt to a split, so "
+                       "detect --split cannot be told from the detector's file alone");
+  }
 }
 
 }  // namespace
@@ -661,7 +1050,9 @@ int main(int argc, char** argv) {
 
     check_refusals(fixtures, cases);
     check_odd_projects(fixtures, cases, scratch);
-    check_pipeline(fixtures, cases, scratch);
+    if (const auto learnt = check_pipeline(fixtures, cases, scratch)) {
+      check_group_sets(fixtures, cases, scratch, *learnt);
+    }
 
     if (mic::test::problems.empty()) {
       fs::remove_all(scratch, ignored);

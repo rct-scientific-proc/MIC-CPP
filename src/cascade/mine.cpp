@@ -185,17 +185,21 @@ MineResult run_detect_mine(const MineOptions& o, std::ostream& log) {
         project.path, o.detector));
   }
   const std::size_t n = project.images.size();
-  std::vector<Split> split(n);
+  const ImageSplits sets = image_splits(project, meta, !o.ignore_group_splits, o.new_split);
+  const std::vector<std::optional<Split>>& split = sets.split;
+  std::vector<bool> left_out(n, false);
+  for (const std::size_t i : sets.in_no_set) {
+    left_out[i] = true;
+  }
   std::vector<std::string> unnamed;
+  for (const std::size_t i : sets.unnamed) {
+    unnamed.push_back(project.images[i].path);
+  }
+  // Each image that has a part, with a file of its own.
+  std::vector<const ProjectImage*> every;
   for (std::size_t i = 0; i < n; ++i) {
-    const ProjectImage& image = project.images[i];
-    const std::optional<Split> s = meta.split_of(image.path);
-    if (s) {
-      split[i] = *s;
-    } else if (o.new_split) {
-      split[i] = *o.new_split;
-    } else {
-      unnamed.push_back(image.path);
+    if (!left_out[i]) {
+      every.push_back(&project.images[i]);
     }
   }
   const auto list = [](const std::vector<std::string>& paths) {
@@ -208,12 +212,17 @@ MineResult run_detect_mine(const MineOptions& o, std::ostream& log) {
     }
     return text;
   };
-  require_image_files(project);
+  require_image_files(project.path, every);
   if (!unnamed.empty()) {
     throw ProjectError(std::format(
         "{} gives no split for {} of the project's images (it was not trained on them); say "
         "where they go with --new-split train|validate|test:{}",
         o.detector, unnamed.size(), list(unnamed)));
+  }
+  if (every.empty() && n > 0) {
+    throw ProjectError(std::format(
+        "{}: none of its images is in a set (its group_splits): there is nothing to mine",
+        project.path));
   }
 
   engine::Detector detector(meta.network(o.device, o.amp));
@@ -225,24 +234,30 @@ MineResult run_detect_mine(const MineOptions& o, std::ostream& log) {
                      detector.amp() ? ", mixed precision" : "", o.threshold);
   log << std::format("chips: {} pixels over {} m; a proposal finds an object within {} m\n",
                      meta.pixels, meta.metres, meta.match_metres);
+  log << sets.notes(project, o.detector);
+  if (o.new_split && !o.ignore_group_splits && project.gives_sets()) {
+    log << "  --new-split is not used: the project's group_splits says where each image goes\n";
+  }
 
   // ---- the detector over every image: which chips to cut, and the chips ----------------
   ProgressLine progress(o.progress);
   MineResult result;
-  result.images = static_cast<std::int64_t>(n);
+  result.images = static_cast<std::int64_t>(every.size());
+  result.left_out = static_cast<std::int64_t>(sets.in_no_set.size());
   std::vector<std::vector<Row>> rows(n);
   const auto chip_bytes = static_cast<std::size_t>(meta.pixels * meta.pixels * meta.bands);
   fs::path waiting = target;
   waiting += ".chips.tmp";
   Spool spool(waiting);
   std::vector<std::uint8_t> chips;
-  std::vector<const ProjectImage*> every;
-  for (const ProjectImage& image : project.images) {
-    every.push_back(&image);
-  }
+  const std::size_t to_detect = every.size();
+  std::size_t detecting = 0;
   GroundImageLoader loader(std::move(every), meta.metres, meta.pixels, o.gsd);
   for (std::size_t i = 0; i < n; ++i) {
-    progress.show(std::format("  detecting {}/{}", i + 1, n));
+    if (left_out[i]) {
+      continue;
+    }
+    progress.show(std::format("  detecting {}/{}", ++detecting, to_detect));
     const ProjectImage& image = project.images[i];
     const GroundImage ground = loader.next();
     if (ground.bytes.channels != meta.bands) {
@@ -263,7 +278,7 @@ MineResult run_detect_mine(const MineOptions& o, std::ostream& log) {
         result.near_objects += 1;
       }
     }
-    const auto s = static_cast<std::size_t>(split[i]);
+    const auto s = static_cast<std::size_t>(*split[i]);
     std::int64_t mistakes = 0;
     for (const MinedRow& mined :
          mined_rows(found, near, ground.labels, o.max_negatives, hard_negative)) {
@@ -327,7 +342,7 @@ MineResult run_detect_mine(const MineOptions& o, std::ostream& log) {
     for (const Row& row : rows[i]) {
       labels.push_back(row.label);
       gt.push_back(row.kind == MinedKind::mistake ? 0 : 1);
-      splits.push_back(static_cast<std::uint8_t>(split[i]));
+      splits.push_back(static_cast<std::uint8_t>(*split[i]));
       source_index.push_back(static_cast<std::int32_t>(i));
       source_x.push_back(row.source_x);
       source_y.push_back(row.source_y);

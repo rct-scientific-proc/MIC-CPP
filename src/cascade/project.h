@@ -1,20 +1,27 @@
 // A GeoLabeller project, as the detection cascade reads it (cascade.md, "The
 // project file"): the classes, and for each image its file, its size, the
 // ground it covers and its point labels. Rejected labels and labels of a
-// class the project does not list are left out and counted.
+// class the project does not list are left out and counted. Also the set -
+// train, validate or test - that the project's group_splits gives each image
+// (cascade.md, "Splits").
 //
 // Positions are GeoLabeller's: pixels from the image's top-left corner, so
 // pixel i covers [i, i + 1). No LibTorch, no HDF5; the JSON library stays
 // out of this header.
 #pragma once
 
+#include "cascade/split.h"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <map>
 #include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -37,7 +44,10 @@ struct ProjectImage {
   std::string path;      // as the project names it
   std::string resolved;  // the file found for it (UTF-8); empty when none was
   std::string name;
-  std::string group;
+  std::string group;  // its group's path in the project: "survey/north"
+  // The set the project's group_splits puts it in; none when it is in no
+  // set, as every image of a project without group_splits is.
+  std::optional<Split> set;
   std::int64_t original_width = 0;  // 0: unknown
   std::int64_t original_height = 0;
   std::optional<double> geodesic_width_m;
@@ -55,12 +65,31 @@ struct ProjectImage {
   }
 };
 
+// GeoLabeller's group_splits (project format 5.4): the set of each group that
+// is given one of its own, by the group's path as the file writes it. No
+// value: "none", in no set while a group above it is in one.
+using GroupSplits = std::map<std::string, std::optional<Split>, std::less<>>;
+
+// The set of the images of `group`: the entry for the group's path, else the
+// entry of the nearest group above it - the path cut back one '/' at a time.
+// None when that entry says "none", when no group at or above it has one, and
+// for an image in no group. A '/' at either end of `group` is not part of its
+// path; the entries' paths are taken as they are written.
+std::optional<Split> set_of_group(const GroupSplits& group_splits, std::string_view group);
+
 struct Project {
   std::string path;
   std::vector<std::string> classes;
   std::vector<ProjectImage> images;
   std::vector<std::string> unknown_classes;  // the classes left out, sorted
+  GroupSplits group_splits;
+  // The groups whose group_splits entry says nothing - it is not "train",
+  // "validate", "test" or "none" - and is passed over, as GeoLabeller does.
+  std::vector<std::string> unread_group_splits;
 
+  // Whether the project says which of its images train, validate and test:
+  // group_splits gives a group one of the three sets.
+  [[nodiscard]] bool gives_sets() const noexcept;
   [[nodiscard]] std::int64_t rejected() const noexcept;
   [[nodiscard]] std::int64_t unknown() const noexcept;
   [[nodiscard]] std::int64_t labels() const noexcept;

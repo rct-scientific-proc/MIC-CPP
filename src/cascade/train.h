@@ -9,7 +9,7 @@
 //                     epoch")
 //   detector_last.h5  the last epoch
 //   metrics.csv       one line per epoch
-//   splits.json       each image's split
+//   splits.json       each image's split, and where the splits come from
 //   config.json       the options the run used
 #pragma once
 
@@ -35,7 +35,13 @@ struct TrainOptions {
   std::optional<double> object_metres;  // unset: metres / 2
   std::optional<double> match_metres;   // unset: object_metres / 2
   std::optional<double> suppress_metres;  // unset: object_metres; 0: none
-  std::array<double, 3> split{70.0, 15.0, 15.0};
+  // The shares of the images dealt to train, validate and test. Unset: the
+  // project's own sets when its group_splits gives any (cascade.md,
+  // "Splits"), else 70, 15, 15. Set beside a project that gives sets, it is
+  // refused unless ignore_group_splits says which of the two is meant.
+  std::optional<std::array<double, 3>> split;
+  // Deal the images at random whatever the project's group_splits says.
+  bool ignore_group_splits = false;
   std::uint64_t seed = 0;
   int epochs = 30;
   std::int64_t batch_size = 16;
@@ -63,6 +69,8 @@ struct TrainResult {
   Evaluation best;  // its numbers on validation
   std::array<std::int64_t, 3> images{};  // train, validate, test
   std::array<std::int64_t, 3> objects{};
+  bool by_group = false;       // the sets are the project's (group_splits), not dealt
+  std::int64_t left_out = 0;   // images in no set: they have no part in the run
 };
 
 // The options as a JSON object's text (config.json, and the detector's

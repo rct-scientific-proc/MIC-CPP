@@ -79,7 +79,47 @@ bool is_utm(std::int64_t epsg) {
   return (epsg >= 32601 && epsg <= 32660) || (epsg >= 32701 && epsg <= 32760);
 }
 
+// What a group_splits entry gives its group: a set, or no set ("none").
+// Nothing at all for any other word.
+std::optional<std::optional<Split>> group_choice(const std::string& word) {
+  if (word == "train") {
+    return std::optional(Split::train);
+  }
+  if (word == "validate") {
+    return std::optional(Split::validate);
+  }
+  if (word == "test") {
+    return std::optional(Split::test);
+  }
+  if (word == "none") {
+    return std::optional<Split>();
+  }
+  return std::nullopt;
+}
+
 }  // namespace
+
+std::optional<Split> set_of_group(const GroupSplits& group_splits, std::string_view group) {
+  while (!group.empty() && group.front() == '/') {
+    group.remove_prefix(1);
+  }
+  while (!group.empty() && group.back() == '/') {
+    group.remove_suffix(1);
+  }
+  while (!group.empty()) {
+    if (const auto found = group_splits.find(group); found != group_splits.end()) {
+      return found->second;
+    }
+    const std::size_t cut = group.rfind('/');
+    group = cut == std::string_view::npos ? std::string_view() : group.substr(0, cut);
+  }
+  return std::nullopt;
+}
+
+bool Project::gives_sets() const noexcept {
+  return std::any_of(group_splits.begin(), group_splits.end(),
+                     [](const auto& entry) { return entry.second.has_value(); });
+}
 
 std::int64_t Project::rejected() const noexcept {
   std::int64_t total = 0;
@@ -145,6 +185,21 @@ Project read_project(const std::string& path, const std::vector<std::string>& im
     project.classes.push_back(value);
   }
 
+  // Train, validate and test by group. As GeoLabeller reads it: a member that
+  // is not an object says nothing, and nor does an entry that is not one of
+  // the four words.
+  if (const auto sets = root.find("group_splits"); sets != root.end() && sets->is_object()) {
+    for (const auto& [group, value] : sets->items()) {
+      const auto choice = value.is_string() ? group_choice(value.get<std::string>())
+                                            : std::nullopt;
+      if (choice) {
+        project.group_splits.emplace(group, *choice);
+      } else {
+        project.unread_group_splits.push_back(group);
+      }
+    }
+  }
+
   const fs::path project_dir = file.parent_path();
   std::set<std::string> unknown_classes;
   for (std::size_t i = 0; i < images->size(); ++i) {
@@ -156,6 +211,7 @@ Project read_project(const std::string& path, const std::vector<std::string>& im
     image.path = text(entry, "path");
     image.name = text(entry, "name");
     image.group = text(entry, "group");
+    image.set = set_of_group(project.group_splits, image.group);
     const std::string where =
         std::format("image {} ({})", i + 1, image.path.empty() ? image.name : image.path);
     if (image.path.empty()) {

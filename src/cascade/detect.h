@@ -24,6 +24,9 @@ struct DetectOptions {
   // (the folders' images, not their subfolders'), whose pixel size is gsd.
   std::string project;
   std::optional<Split> split;
+  // With split: the project's group_splits has no say in which images those
+  // are (cascade.md, "Splits").
+  bool ignore_group_splits = false;
   std::vector<std::string> image_dirs;  // where else to look for a project's images
   std::vector<std::string> images;
   std::optional<double> gsd;

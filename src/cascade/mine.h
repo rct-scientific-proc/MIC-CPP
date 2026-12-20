@@ -1,5 +1,5 @@
 // mic detect-mine: chips for stage 2 (cascade.md, "Mining"). The detector
-// runs over every image of the project; what it finds becomes genuine chips,
+// runs over every image of the project that is in a set; what it finds becomes genuine chips,
 // what it finds where nothing is labelled becomes hard negatives, and the
 // labelled objects it misses are kept as genuine chips too. The result is a
 // dataset file `mic train` reads.
@@ -25,9 +25,12 @@ struct MineOptions {
   std::string out;       // the dataset file written; replaced when it exists
   double threshold = 0.1;
   std::int64_t max_negatives = 500;  // an image's hard negatives, the highest scores first
-  // Where an image the detector's file does not name goes; unset: such an
-  // image is refused.
+  // Where an image the detector's file does not name goes, of a project
+  // that gives no sets of its own; unset: such an image is refused.
   std::optional<Split> new_split;
+  // Take every image, whatever the project's group_splits says (cascade.md,
+  // "Splits"): for a detector trained that way.
+  bool ignore_group_splits = false;
   std::optional<double> gsd;
   std::string device = "auto";
   bool amp = true;  // the detector in mixed precision (CUDA only)
@@ -35,7 +38,8 @@ struct MineOptions {
 };
 
 struct MineResult {
-  std::int64_t images = 0;
+  std::int64_t images = 0;    // the ones the detector ran over
+  std::int64_t left_out = 0;  // in no set of the project's
   std::int64_t rows = 0;
   // By split (train, validate, test): proposals that found an object, that
   // found nothing (kept as hard negatives), and objects no proposal found.

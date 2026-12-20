@@ -48,6 +48,20 @@
 //                         resized (GeoLabeller's original twice the file); tiny (8 x 6).
 //   edge/imagery/, edge/byname*.tif, edge_extra/, edge_extra2/: their files.
 //   refuse/missing.geolabel  an image found nowhere; refuse/bands.geolabel 3 bands and 1.
+//   sets/sets.geolabel    GeoLabeller 5.4: the learn project's scenes (the same files, by
+//                         their absolute paths), each in a group of its own, and a
+//                         group_splits that gives 5 scenes to train (a group's own entry;
+//                         the group above, one and three levels up; a path written with
+//                         slashes at its ends; an entry that is no word, "training"), 2 to
+//                         validate (an entry under train's), 2 to test (an entry under a
+//                         "none"; an entry that is a number, passed over for the group
+//                         above) and 3 to no set ("none"; "surveyor", which only begins as
+//                         "survey" does; no "group" at all).
+//   sets/rules.geolabel   35 images that are nowhere, with no labels, one for each turn of
+//                         the rule: entries that say nothing ("Train", null, a list), paths
+//                         with slashes at their ends and an empty name in the middle, in an
+//                         entry and in an image's group, "" given a set, "none" with and
+//                         without a set above it, names in UTF-8, "group": null.
 //   cascade_cases.json    the answers (below); cascade_cases.h5 their arrays.
 //
 // ---- cascade_cases.json -----------------------------------------------------------------
@@ -67,6 +81,12 @@
 //     splits[] {split [T, V, S], seed, expected (each image's split, project order), counts},
 //     learn also: truth, design, objects.
 //   refusals[]: {file, why, names}: projects mic must refuse, naming `names`.
+//   sets.scenes, sets.rules: file, group_splits (as written), unread (the groups whose
+//     entry says nothing, in byte order), images[] in project order: index, path, group
+//     (null when the entry has none or null; rules also has_group), set ("train" |
+//     "validate" | "test" | "none"); scenes also name, labels (the ones kept), counts
+//     {train, validate, test, none: {images, labels}}, and dealt[]: as a project's
+//     splits[], for when group_splits is not followed.
 //   stretch[]: {image (edge index), file, dtype, h5, lo[3], hi[3]}; h5 <h5>/values (H, W, 3)
 //     float64 (the file's values, NaN kept) and <h5>/expected (H, W, 3) uint8.
 //   splits[]: {n, split, seed, paths (project order), byte_order, shuffled (indices),
@@ -107,6 +127,10 @@
 //     present. Resampled sizes are round_half_even(W * metres_x * P / M) left to right in
 //     double, metres_x = geodesic_width_m / W; no case lies within 1e-9 of a half but
 //     exact halves (marked "tie").
+//   - Sets by group: the reader of GeoLabeller's ICD (3.13), line for line, and each
+//     image's set also written down by hand in the kit: the two must agree. Where the ICD
+//     is silent: a "group" that is not text is no group; an entry's path is never
+//     normalised (so "t/" and "/u" are entries for no group).
 //   - Splits: shares are whole numbers here; n * V / (T + V + S) is rounded exactly (which
 //     is what double arithmetic gives for these). Paths in byte order, equal ones in project
 //     order; shuffled as util::Rng::shuffle draws. n = 0 is not a case (the rules would loop).
@@ -152,10 +176,11 @@ std::string write_cascade_fixtures(const fs::path& out, std::uint64_t seed) {
   cases.update(cascade::write_cases(h5.get(), seed));
   write_json(folder / "cascade_cases.json", cases, 1);
   const Json& projects = cases.at("projects");
-  return std::format("{} learn scenes, {} edge images, {} split, {} chip, {} target, {} "
-                     "proposal and {} matching cases",
+  return std::format("{} learn scenes, {} edge images, {} group rules, {} split, {} chip, {} "
+                     "target, {} proposal and {} matching cases",
                      projects.at("learn").at("images").size(),
-                     projects.at("edge").at("images").size(), cases.at("splits").size(),
+                     projects.at("edge").at("images").size(),
+                     cases.at("sets").at("rules").at("images").size(), cases.at("splits").size(),
                      cases.at("chips").size(), cases.at("targets").size(),
                      cases.at("proposals").size(), cases.at("matching").size());
 }

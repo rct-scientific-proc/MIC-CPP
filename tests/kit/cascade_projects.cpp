@@ -519,7 +519,7 @@ Json project_splits(const Json& project) {
   return out;
 }
 
-Json write_learn(const fs::path& root, Xoshiro& rng) {
+Json write_learn(const fs::path& root, Xoshiro& rng, Json& document) {
   const fs::path folder = root / "cascade" / "learn";
   fs::create_directories(folder / "imagery");
   std::vector<Scene> scenes;
@@ -596,6 +596,7 @@ Json write_learn(const fs::path& root, Xoshiro& rng) {
     images.push_back(entries[i]);
   }
   const Json project = project_file(images, id);
+  document = project;
   write_json(folder / "learn.geolabel", project);
   write_json(folder / "truth.json", truth);
 
@@ -954,14 +955,210 @@ Json write_refusals(const fs::path& root, Xoshiro& rng) {
         {"names", generic_utf8(folder / "grey.tif")}}});
 }
 
+// ---- sets by group --------------------------------------------------------------------
+
+// A group as an image's entry has it, and the set it is meant to be in:
+// written down here by hand, and held against the oracle's reading of
+// group_splits.
+struct Grouped {
+  Json group;          // text; null
+  bool member = true;  // false: the entry has no "group" at all
+  const char* set = "none";
+};
+
+void put_group(Json& entry, const Grouped& grouped) {
+  if (grouped.member) {
+    entry["group"] = grouped.group;
+  } else {
+    entry.erase("group");
+  }
+}
+
+// The entry's set by the oracle, which must be the one designed.
+std::string checked_set(const Json& project, const Json& entry, const Grouped& grouped) {
+  const std::string set = oracle::set_of(project, entry);
+  if (set != grouped.set) {
+    throw std::logic_error(std::format("the kit's design and its reading of group_splits "
+                                       "differ: {} in {}, designed {}",
+                                       set, entry.value("group", Json()).dump(), grouped.set));
+  }
+  return set;
+}
+
+Json unread_entries(const Json& group_splits) {
+  Json unread = Json::array();
+  for (const auto& [group, value] : group_splits.items()) {
+    const bool word = value.is_string() &&
+                      (value == "train" || value == "validate" || value == "test" ||
+                       value == "none");
+    if (!word) {
+      unread.push_back(group);
+    }
+  }
+  return unread;
+}
+
+// sets/sets.geolabel: the learn project's scenes, each in a group, with a
+// group_splits. sets/rules.geolabel: images that are nowhere, one for each
+// turn of the rule.
+Json write_sets(const fs::path& root, const Json& learn, const Json& learn_spec) {
+  const fs::path folder = root / "cascade" / "sets";
+  fs::create_directories(folder);
+
+  // ---- the scenes
+  Json scene_splits = Json::object();
+  scene_splits["survey"] = "train";
+  scene_splits["survey/east"] = "training";  // no word of the four
+  scene_splits["survey/north"] = "validate";
+  scene_splits["survey/north/rejects"] = "none";
+  scene_splits["survey/north/rejects/kept"] = "test";
+  scene_splits["wrecks"] = "test";
+  scene_splits["wrecks/shallow"] = 3;  // not text
+  const std::vector<std::pair<std::string, Grouped>> scenes = {
+      {"scene_01", {"survey", true, "train"}},
+      {"scene_02", {"survey/south", true, "train"}},
+      {"scene_03", {"survey/south/pass_2/deep", true, "train"}},
+      {"scene_04", {"/survey/south/", true, "train"}},
+      {"scene_05", {"survey/east", true, "train"}},
+      {"scene_06", {"survey/north", true, "validate"}},
+      {"scene_07", {"survey/north/pass_2", true, "validate"}},
+      {"scene_08", {"survey/north/rejects", true, "none"}},
+      {"scene_09", {"survey/north/rejects/kept", true, "test"}},
+      {"scene_10", {"wrecks/shallow", true, "test"}},
+      {"scene_11", {"surveyor", true, "none"}},
+      {"scene_12", {nullptr, false, "none"}}};
+  Json project = learn;
+  project["version"] = "5.4";
+  project["group_splits"] = scene_splits;
+  Json records = Json::array();
+  Json counts = Json::object();
+  for (const char* set : {"train", "validate", "test", "none"}) {
+    counts[set] = {{"images", 0}, {"labels", 0}};
+  }
+  for (std::size_t n = 0; n < project.at("images").size(); ++n) {
+    Json& entry = project["images"][n];
+    const std::string name = entry.at("name").get<std::string>();
+    const auto designed = std::find_if(scenes.begin(), scenes.end(),
+                                       [&](const auto& scene) { return scene.first == name; });
+    if (designed == scenes.end()) {
+      throw std::logic_error("the sets project has no group for " + name);
+    }
+    put_group(entry, designed->second);
+    const std::string set = checked_set(project, entry, designed->second);
+    const std::size_t labels = learn_spec.at("images").at(n).at("labels").size();
+    records.push_back({{"index", n},
+                       {"name", name},
+                       {"path", entry.at("path")},
+                       {"group", designed->second.member ? designed->second.group : Json()},
+                       {"set", set},
+                       {"labels", labels}});
+    counts[set]["images"] = counts[set]["images"].get<std::size_t>() + 1;
+    counts[set]["labels"] = counts[set]["labels"].get<std::size_t>() + labels;
+  }
+  write_json(folder / "sets.geolabel", project);
+
+  // ---- the rule, turn by turn
+  Json rule_splits = Json::object();
+  rule_splits["a"] = "train";
+  rule_splits["a/b"] = "validate";
+  rule_splits["a/b/c"] = "none";
+  rule_splits["a/b/c/d"] = "test";
+  rule_splits["a/x"] = "Train";                  // the words are lower case
+  rule_splits["a/y"] = nullptr;                  // not text
+  rule_splits["a/z"] = Json::array({"test"});    // not text
+  rule_splits["t"] = "test";
+  rule_splits["t/"] = "train";      // a path written with a slash at its end is no group's
+  rule_splits["/u"] = "validate";   // nor one with a slash at its start
+  rule_splits["v//w"] = "validate"; // a name that is empty is a name
+  rule_splits[""] = "train";        // no group is no group
+  rule_splits["n"] = "none";        // none under no set
+  rule_splits["n/in"] = "validate";
+  rule_splits["caf\xC3\xA9/\xC3\xA9t\xC3\xA9"] = "test";
+  const std::vector<Grouped> rules = {
+      {"a", true, "train"},                  // its own entry
+      {"a/b", true, "validate"},             // its own, not the group's above
+      {"a/b/c", true, "none"},               // "none"
+      {"a/b/c/d", true, "test"},             // a set again under "none"
+      {"a/b/c/e", true, "none"},             // "none" from above: the search stops at it
+      {"a/b/c/d/e/f", true, "test"},         // two groups above
+      {"a/q", true, "train"},                // the group above
+      {"a/b/q/r", true, "validate"},         // the nearest above, not the first
+      {"a/x", true, "train"},                // an entry that says nothing is passed over
+      {"a/y", true, "train"},
+      {"a/z", true, "train"},
+      {"A", true, "none"},                   // case matters
+      {"ab", true, "none"},                  // a name that begins as another does
+      {" a", true, "none"},                  // nothing is trimmed but '/'
+      {"t", true, "test"},
+      {"t/", true, "test"},                  // slashes at the ends are not part of the path
+      {"/t", true, "test"},
+      {"//t//", true, "test"},
+      {"a/b/", true, "validate"},
+      {"u", true, "none"},                   // "/u" is no entry for u
+      {"/u", true, "none"},
+      {"v//w", true, "validate"},            // the path as written, the middle untouched
+      {"v//w/x", true, "validate"},
+      {"v/w", true, "none"},
+      {"a//b", true, "train"},               // cut to "a/" (no entry), then to "a"
+      {"", true, "none"},                    // no group, whatever "" is given
+      {"/", true, "none"},
+      {nullptr, false, "none"},              // no "group" member
+      {nullptr, true, "none"},               // "group": null
+      {"n", true, "none"},
+      {"n/in", true, "validate"},            // a set under a "none" with nothing above
+      {"n/out", true, "none"},
+      {"caf\xC3\xA9/\xC3\xA9t\xC3\xA9/x", true, "test"},  // UTF-8, byte for byte
+      {"caf\xC3\xA9", true, "none"},
+      {"cafe/ete", true, "none"}};
+  Json rule_images = Json::array();
+  for (std::size_t k = 0; k < rules.size(); ++k) {
+    Json entry = {{"path", std::format("nowhere/rule_{:02d}.tif", k + 1)},
+                  {"name", std::format("rule_{:02d}", k + 1)},
+                  {"labels", Json::array()}};
+    put_group(entry, rules[k]);
+    rule_images.push_back(entry);
+  }
+  Json rule_project = project_file(rule_images, 1);
+  rule_project["version"] = "5.4";
+  rule_project["group_splits"] = rule_splits;
+  Json rule_records = Json::array();
+  for (std::size_t k = 0; k < rules.size(); ++k) {
+    const Json& entry = rule_project.at("images").at(k);
+    rule_records.push_back({{"index", k},
+                            {"path", entry.at("path")},
+                            {"group", rules[k].member ? rules[k].group : Json()},
+                            {"has_group", rules[k].member},
+                            {"set", checked_set(rule_project, entry, rules[k])}});
+  }
+  write_json(folder / "rules.geolabel", rule_project);
+
+  return {{"scenes",
+           {{"file", relative_name(folder / "sets.geolabel", root)},
+            {"group_splits", scene_splits},
+            {"unread", unread_entries(scene_splits)},
+            {"images", records},
+            {"counts", counts},
+            {"dealt", project_splits(project)}}},
+          {"rules",
+           {{"file", relative_name(folder / "rules.geolabel", root)},
+            {"group_splits", rule_splits},
+            {"unread", unread_entries(rule_splits)},
+            {"images", rule_records}}}};
+}
+
 }  // namespace
 
 Json write_projects(const fs::path& fixtures, hid_t h5, std::uint64_t seed) {
   const fs::path root = fs::absolute(fixtures).lexically_normal();
   Xoshiro rng(seed ^ 0xC45CADEULL);
   Json stretch = Json::array();
-  Json projects = {{"learn", write_learn(root, rng)}, {"edge", write_edge(root, rng, h5, stretch)}};
-  return {{"projects", projects}, {"refusals", write_refusals(root, rng)}, {"stretch", stretch}};
+  Json learn;  // the learn project as written
+  Json projects = {{"learn", write_learn(root, rng, learn)}};
+  projects["edge"] = write_edge(root, rng, h5, stretch);
+  const Json refusals = write_refusals(root, rng);
+  // The sets projects draw nothing: the ones before them stay as they were.
+  const Json sets = write_sets(root, learn, projects.at("learn"));
+  return {{"projects", projects}, {"refusals", refusals}, {"stretch", stretch}, {"sets", sets}};
 }
 
 }  // namespace mic::kit::cascade

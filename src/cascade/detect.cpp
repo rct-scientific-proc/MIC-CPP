@@ -102,6 +102,7 @@ DetectResult run_detect(const DetectOptions& o, std::ostream& log) {
 
   // ---- the images ---------------------------------------------------------------------
   std::vector<Source> sources;
+  std::string split_notes;
   if (!o.project.empty()) {
     const Project project = read_project(o.project, o.image_dirs);
     if (project.classes != meta.classes) {
@@ -110,20 +111,29 @@ DetectResult run_detect(const DetectOptions& o, std::ostream& log) {
           "order)",
           project.path, o.detector));
     }
-    for (const ProjectImage& image : project.images) {
-      if (o.split) {
-        const std::optional<Split> s = meta.split_of(image.path);
-        if (!s || *s != *o.split) {
-          continue;
+    // Every image; or, of a split, the ones mining gives it.
+    bool by_group = false;
+    if (o.split) {
+      const ImageSplits sets =
+          image_splits(project, meta, !o.ignore_group_splits, std::nullopt);
+      for (std::size_t i = 0; i < project.images.size(); ++i) {
+        if (sets.split[i] == o.split) {
+          sources.push_back(Source{project.images[i], true});
         }
       }
-      sources.push_back(Source{image, true});
+      split_notes = sets.notes(project, o.detector);
+      by_group = !o.ignore_group_splits && project.gives_sets();
+    } else {
+      for (const ProjectImage& image : project.images) {
+        sources.push_back(Source{image, true});
+      }
     }
     if (sources.empty()) {
-      throw ProjectError(std::format("{}: no image {}", project.path,
-                                     o.split ? std::format("in the {} split of {}",
-                                                           split_name(*o.split), o.detector)
-                                             : std::string("to run over")));
+      throw ProjectError(std::format(
+          "{}: no image {}", project.path,
+          o.split ? std::format("in the {} split of {}{}", split_name(*o.split), o.detector,
+                                by_group ? ", nor by the project's group_splits" : "")
+                  : std::string("to run over")));
     }
     // Each of them with a file of its own, known before the first is read.
     std::vector<const ProjectImage*> chosen;
@@ -180,6 +190,7 @@ DetectResult run_detect(const DetectOptions& o, std::ostream& log) {
   log << std::format("classifier: {} ({}, threshold {:.4f}{}), on {}\n", o.classifier_path,
                      cmeta.arch, cmeta.threshold, cmeta.per_class() ? " and per class" : "",
                      scorer.device());
+  log << split_notes;
 
   // ---- each image -----------------------------------------------------------------------
   ProgressLine progress(o.progress);

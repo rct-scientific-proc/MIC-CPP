@@ -124,7 +124,13 @@ void add_cascade_commands(CLI::App& app, CascadeCommands& c) {
                     "kept (one object, one proposal); 0 keeps every peak")
       ->default_str("--object-metres");
   train->add_option("--split", c.train_split,
-                    "The shares of the images that train, validate and test");
+                    "The shares of the images dealt at random to train, validate and test. "
+                    "Not for a project whose group_splits says which groups those are, "
+                    "unless with --ignore-group-splits")
+      ->default_str("the project's group_splits; without one, 70,15,15");
+  train->add_flag("--ignore-group-splits", t.ignore_group_splits,
+                  "Deal the images at random (--split) even when the project says which of "
+                  "its groups train, validate and test");
   train->add_option("--seed", t.seed, "Seeds the splits, the weights and the tiles");
   train->add_option("--epochs", t.epochs, "Passes over the train images")
       ->check(CLI::Range(1, 100000));
@@ -174,9 +180,13 @@ void add_cascade_commands(CLI::App& app, CascadeCommands& c) {
                    "Hard negatives an image, the highest scores first")
       ->check(CLI::Range(0, 1000000));
   mine->add_option("--new-split", c.mine_new_split,
-                   "The split of images the detector's file does not name; without it such "
-                   "images are refused")
+                   "The split of images the detector's file does not name, when the project "
+                   "gives no sets of its own (group_splits); without it such images are "
+                   "refused")
       ->check(CLI::IsMember(kSplits));
+  mine->add_flag("--ignore-group-splits", m.ignore_group_splits,
+                 "Take every image, whatever the project's group_splits says: for a detector "
+                 "trained with the same flag");
   mine->add_option("--gsd", m.gsd, "Metres a pixel, for images the project gives no ground size");
   add_image_dirs(mine, m.image_dirs);
   mine->add_option("--device", m.device, "Where the network runs")->check(CLI::IsMember(kDevices));
@@ -206,8 +216,12 @@ void add_cascade_commands(CLI::App& app, CascadeCommands& c) {
                      "A GeoLabeller project: its images, and its labels to score against")
       ->check(CLI::ExistingFile);
   detect->add_option("--split", c.detect_split,
-                     "With --project: only the images of this split in the detector's file")
+                     "With --project: only the images of this split, as mic detect-mine "
+                     "gives them (the detector's file, then the project's group_splits)")
       ->check(CLI::IsMember(kSplits));
+  detect->add_flag("--ignore-group-splits", d.ignore_group_splits,
+                   "With --split: the project's group_splits has no say, for a detector "
+                   "trained with the same flag");
   detect->add_option("--gsd", d.gsd, "Metres a pixel, for images with no ground size");
   add_image_dirs(detect, d.image_dirs);
   detect->add_option("--threshold", d.threshold, "The lowest detector score taken")
@@ -230,7 +244,9 @@ void add_cascade_commands(CLI::App& app, CascadeCommands& c) {
 
 std::optional<int> run_cascade_command(CascadeCommands& c) {
   if (c.train_command != nullptr && *c.train_command) {
-    c.train.split = parse_shares(c.train_split);
+    if (c.train_command->get_option("--split")->count() > 0) {
+      c.train.split = parse_shares(c.train_split);
+    }
     if (c.train.out_dir.empty() && !c.train.dry_run) {
       c.train.out_dir = "detector_" + utc_stamp();
     }

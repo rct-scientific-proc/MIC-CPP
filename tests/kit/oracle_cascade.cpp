@@ -325,6 +325,41 @@ SplitDraw split_images(const std::vector<std::string>& paths, std::int64_t t, st
   return draw;
 }
 
+// ---- sets by group --------------------------------------------------------------------
+
+std::string set_of(const Json& project, const Json& image) {
+  const Json none = Json::object();
+  const Json& sets = project.contains("group_splits") && project.at("group_splits").is_object()
+                         ? project.at("group_splits")
+                         : none;
+  std::string path;
+  if (image.contains("group") && image.at("group").is_string()) {
+    path = image.at("group").get<std::string>();
+  }
+  // path.strip("/")
+  std::size_t first = 0;
+  while (first < path.size() && path[first] == '/') {
+    ++first;
+  }
+  std::size_t last = path.size();
+  while (last > first && path[last - 1] == '/') {
+    --last;
+  }
+  path = path.substr(first, last - first);
+  while (!path.empty()) {
+    if (sets.contains(path) && sets.at(path).is_string()) {
+      const std::string word = sets.at(path).get<std::string>();
+      if (word == "train" || word == "validate" || word == "test" || word == "none") {
+        return word;
+      }
+    }
+    // path.rpartition("/")[0]
+    const std::size_t cut = path.rfind('/');
+    path = cut == std::string::npos ? std::string() : path.substr(0, cut);
+  }
+  return "none";
+}
+
 // ---- pixels ---------------------------------------------------------------------------
 
 double percentile(const std::vector<double>& values, double p) {

@@ -5,6 +5,7 @@
 #include <format>
 #include <limits>
 #include <stdexcept>
+#include <unordered_map>
 
 namespace mic::cascade {
 
@@ -64,6 +65,67 @@ std::optional<Split> DetectorMeta::split_of(const std::string& path) const {
     }
   }
   return std::nullopt;
+}
+
+ImageSplits image_splits(const Project& project, const DetectorMeta& meta, bool use_group_splits,
+                         std::optional<Split> new_split) {
+  const bool by_group = use_group_splits && project.gives_sets();
+  std::unordered_map<std::string, Split> trained;
+  for (const auto& [path, split] : meta.splits) {
+    trained.emplace(path, split);  // the first, as split_of
+  }
+  ImageSplits out;
+  out.split.resize(project.images.size());
+  for (std::size_t i = 0; i < project.images.size(); ++i) {
+    const ProjectImage& image = project.images[i];
+    if (by_group && !image.set) {
+      out.in_no_set.push_back(i);
+      continue;
+    }
+    if (const auto found = trained.find(image.path); found != trained.end()) {
+      out.split[i] = found->second;
+      if (by_group && *image.set != found->second) {
+        out.moved.push_back(i);
+      }
+    } else if (by_group) {
+      out.split[i] = image.set;
+      out.by_project.push_back(i);
+    } else if (new_split) {
+      out.split[i] = new_split;
+    } else {
+      out.unnamed.push_back(i);
+    }
+  }
+  return out;
+}
+
+std::string ImageSplits::notes(const Project& project, const std::string& detector) const {
+  std::string text;
+  if (!in_no_set.empty()) {
+    text += std::format("  images in no set (the project's group_splits), left out: {} of "
+                        "{}\n",
+                        in_no_set.size(), project.images.size());
+  }
+  if (!by_project.empty()) {
+    text += std::format("  images {} was not trained with, in the set the project gives "
+                        "their group: {}\n",
+                        detector, by_project.size());
+  }
+  if (!moved.empty()) {
+    text += std::format("note: images the project gives another set than {} was trained "
+                        "with: {}. The detector's is kept (train the detector again to move "
+                        "them):\n",
+                        detector, moved.size());
+    for (std::size_t k = 0; k < moved.size() && k < 5; ++k) {
+      const ProjectImage& image = project.images[moved[k]];
+      text += std::format("    {}: {}, the project says {}\n", image.path,
+                          split_name(*split[moved[k]]), split_name(*image.set));
+    }
+    if (moved.size() > 5) {
+      text += std::format("    and {} more\n", moved.size() - 5);
+    }
+  }
+  return text;
 }
 
 engine::DetectorOptions DetectorMeta::network(const std::string& device, bool amp) const {

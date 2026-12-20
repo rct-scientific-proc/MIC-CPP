@@ -3,6 +3,7 @@
 // and the split each image of a project is given. No LibTorch, no HDF5.
 #pragma once
 
+#include "cascade/split.h"
 #include "image/image.h"
 
 #include <array>
@@ -72,12 +73,8 @@ Bytes cut_chip(const Bytes& image, double x, double y, std::int64_t size);
 void cut_chip_into(const Bytes& image, double x, double y, std::int64_t size,
                    std::span<std::uint8_t> out);
 
-// Train, validate and test.
-enum class Split : std::uint8_t { train = 0, validate = 1, test = 2 };
-const char* split_name(Split split) noexcept;
-
-// The split of each of n images given in the order of their paths (cascade.md,
-// "Splits"). shares: train, validate, test; train above 0, the others at
+// The split each of n images is dealt, given in the order of their paths
+// (cascade.md, "Splits"). shares: train, validate, test; train above 0, the others at
 // least 0. Throws std::invalid_argument for shares that break that.
 std::vector<Split> assign_splits(std::size_t n, const std::array<double, 3>& shares,
                                  std::uint64_t seed);

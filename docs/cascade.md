@@ -31,6 +31,10 @@ images ──> mic detect (detector, then classifier) ──> detections.json
 Every image is fully labelled: an object nobody marked is taken for ground.
 Images are split into train, validate and test as wholes, so that the
 hard negatives of validation come from images the detector never trained on.
+Which images those are is the project's to say, group by group (in
+GeoLabeller: right-click a group in the Layers panel > Train / Validate /
+Test); of a project that does not say, they are dealt at random
+([Splits](#splits)).
 
 ## Running it
 
@@ -44,8 +48,8 @@ mic detect --detector det/detector.h5 --classifier cls new_scenes/ --gsd 0.5
 
 | Step | What it does | What it writes |
 |---|---|---|
-| `detect-train` | Splits the project's images into train, validate and test as wholes, and resamples each so that `--metres` of ground is `--pixels` pixels. Trains a CenterNet - a heat map of object centres a quarter of the image's size, one map a class, and an offset within each cell - on tiles of the train images, half of them centred near labels. After each epoch it runs over the validation images and keeps the best epoch: one that reaches `--recall-target` (0.98) of the validation objects with the fewest false alarms, or, while none does, the one that finds the most. The threshold is the highest score at which the target is reached, or the floor when it is not | `detector.h5` (the best epoch), `detector_last.h5`, `metrics.csv`, `splits.json`, `config.json` |
-| `detect-mine` | Runs the detector over every image of the project at `--threshold` (0.1, below the detector's own so that the classifier sees its near misses) and matches its proposals to the labels | A dataset file in `mic`'s format: a chip of every object found, of every mistake (as `hard_negative`) and of every object missed, with each image's split, and where each chip came from |
+| `detect-train` | Takes each image's set - train, validate or test - from the project's groups, or deals the images at random when the project names none, and resamples each so that `--metres` of ground is `--pixels` pixels. Trains a CenterNet - a heat map of object centres a quarter of the image's size, one map a class, and an offset within each cell - on tiles of the train images, half of them centred near labels. After each epoch it runs over the validation images and keeps the best epoch: one that reaches `--recall-target` (0.98) of the validation objects with the fewest false alarms, or, while none does, the one that finds the most. The threshold is the highest score at which the target is reached, or the floor when it is not | `detector.h5` (the best epoch), `detector_last.h5`, `metrics.csv`, `splits.json`, `config.json` |
+| `detect-mine` | Runs the detector over every image of the project that is in a set at `--threshold` (0.1, below the detector's own so that the classifier sees its near misses) and matches its proposals to the labels | A dataset file in `mic`'s format: a chip of every object found, of every mistake (as `hard_negative`) and of every object missed, with each image's split, and where each chip came from |
 | `train` | `mic train`, as for any dataset file | A classifier's run directory |
 | `detect` | The detector's proposals, a chip cut round each, and the classifier's verdict on it by its checkpoint's thresholds | `detections.json`: each accepted proposal's position, class, the detector's and the classifier's scores; `--keep-rejected` adds the rest. With a project, the summary says what the detector alone and the cascade found and missed |
 
@@ -90,8 +94,10 @@ GeoLabeller's project (`*.geolabel`, JSON, format 5.x). What `mic` reads:
 | Field | |
 |---|---|
 | `classes` | The class names, in order. |
+| `group_splits` | From format 5.4, and only when a group has been given a set: which groups of images train, validate and test ([Splits](#splits)). |
 | `images[].path` | The image file (a relative path is under the project's folder). When it is not there: the file's name in the project's folder, then in each `--images DIR` given, the first that has it. |
-| `images[].name`, `group` | Reported, not used. |
+| `images[].name` | Reported, not used. |
+| `images[].group` | The image's group in the project, as a path: `survey/north`. Its set is looked up by it. |
 | `images[].original_width`, `original_height` | The image's size in pixels. Missing or 0: unknown. |
 | `images[].geodesic_width_m`, `geodesic_height_m` | The ground the image covers, in metres: top left to top right, and top left to bottom left. |
 | `images[].affine_coeffs`, `crs_epsg` | Used for the ground size only when the geodesic size is missing and the CRS is a UTM zone (EPSG 32601-32660, 32701-32760), whose units are metres: `abs(a)` and `abs(e)` of `[a, b, c, d, e, f]` are then the pixel's width and height. |
@@ -110,8 +116,72 @@ pixels is taken as it is.
 ## Splits
 
 `mic detect-train` gives each image one split, and the detector's file
-records it for mining. `--split T,V,S` (default `70,15,15`) are the shares
-of train, validate and test; `--seed` (0) seeds the draw.
+records it for mining. The splits are the project's own when it names any;
+else the images are dealt at random.
+
+### By group
+
+A project says which of its images train, validate and test with
+`group_splits`, which GeoLabeller writes when a group of the Layers panel is
+given a set:
+
+```json
+"group_splits": {
+  "survey": "train",
+  "survey/north": "validate",
+  "survey/north/rejects": "none",
+  "wrecks": "test"
+}
+```
+
+An image is in the set of its group: the entry whose key is the image's
+`group`, or failing that the entry of the nearest group above it - the path
+cut back one `/` at a time. `"none"`, or no entry at or above the group,
+means the image is in no set, and so does an image with no group. Here an
+image in `survey/south` trains, one in `survey/north` or
+`survey/north/pass_2` validates, one in `survey/north/rejects` is in no set
+and one in `wrecks/deep` tests. `mic` reads it as GeoLabeller does: a `/` at
+either end of an image's group is not part of its path, the keys are taken
+as they are written, and an entry that is not one of the four words is
+passed over (`detect-train` names such entries in a warning).
+
+A project gives sets when at least one entry is `train`, `validate` or
+`test`. `mic detect-train` then follows it:
+
+- Each image takes its group's set. An image in no set has no part in the
+  run: it is not read, need not be there, and is not in the detector's file.
+  `splits.json` lists it as `"none"`.
+- `--split` beside such a project is refused: one of the two has to give
+  way. `--ignore-group-splits` deals the images at random instead, by
+  `--split` and `--seed`, as for a project that names no set.
+- At least one image must train. When none validates - or the ones that do
+  hold no label - the threshold and the best epoch are chosen on the train
+  images, with a warning.
+
+`mic detect-train ... --dry-run` lists each image with its set and stops.
+
+Once a detector is trained, `mic detect-mine` and `mic detect --split` place
+each image by the same three rules, in this order:
+
+1. An image the project puts in no set is left out.
+2. An image the detector's file names keeps the split it was trained with,
+   whatever set the project gives its group now: the detector has seen it,
+   and calling it a test image would not make it one. The images whose set
+   in the project is another are counted and the first few named; to move
+   them, train the detector again.
+3. An image the detector's file does not name - added to the project since,
+   or in no set when the detector was trained - takes its group's set.
+
+Of a project that gives no sets, rule 2 alone applies: an image the
+detector's file does not name is refused by `detect-mine` unless
+`--new-split` places it, and is in no split for `detect --split`.
+`--ignore-group-splits` on either command reads the project that way
+whatever it holds: for a detector trained with the same flag.
+
+### Dealt at random
+
+`--split T,V,S` (default `70,15,15`) are the shares of train, validate and
+test; `--seed` (0) seeds the draw.
 
 The images, in the order of their paths as the project names them (byte
 order), are shuffled with `mic`'s random numbers (`src/util/rng.h`:
@@ -306,8 +376,8 @@ classifier commands refuse it by name.
 ## Mining
 
 `mic detect-mine PROJECT --detector D --out FILE.h5` runs the detector over
-every image of the project (whose classes must be the detector's, in the
-same order) at `--threshold` (default 0.1, below the
+every image of the project that is in a set (the project's classes must be
+the detector's, in the same order) at `--threshold` (default 0.1, below the
 detector's own threshold on purpose: stage 2 should see the detector's
 near misses too) and matches the proposals to the labels as above. Then,
 from each image:
@@ -324,10 +394,12 @@ and a chip of it would teach stage 2 to reject the objects themselves. At
 most `--max-negatives` (500) hard negatives an image, the highest scores
 first. The rows go image by image in the project's order: the proposals from
 the highest score down, then the objects no proposal found, in the
-project's order. Each row's `split` is its image's, from the detector's
-file. An
+project's order. Each row's `split` is its image's ([Splits](#splits)):
+from the detector's file, or for an image the file does not name, from the
+project's groups. Of a project that gives no sets, an
 image the file does not name is refused, naming it, unless `--new-split
-train|validate|test` says where such images go. The file is in `mic`'s dataset format (`h5_format.md`): `images`
+train|validate|test` says where such images go. `source_paths` lists every
+image of the project, the ones left out too. The file is in `mic`'s dataset format (`h5_format.md`): `images`
 (N, P, P, bands) uint8, `labels`, `gt`, `split`, `classes` (the project's,
 then `hard_negative`), and beside them, aligned to the rows: `source_index`
 (int32) into `source_paths` (text, one per image), `source_x` and `source_y`
@@ -338,7 +410,8 @@ then `hard_negative`), and beside them, aligned to the rows: `source_index`
 ## Detection
 
 `mic detect --detector D --classifier C` with a project (`--project P`,
-every image or those of `--split`) or image files and folders (with
+every image, or with `--split` the ones mining gives that split:
+[Splits](#splits)) or image files and folders (with
 `--gsd METRES` for their pixel size). For each image: the detector's
 proposals at `--threshold` (default the detector's own); a chip cut round
 each, as mining cuts them; the classifier's probabilities for the chip
@@ -382,7 +455,8 @@ mic detect-train PROJECT --metres M --pixels P [options]
   --weights FILE | --no-pretrained            ImageNet weights are looked up as for mic train
   --object-metres D                           (M / 2)
   --match-metres R                            (object_metres / 2)
-  --split T,V,S  --seed N                     (70,15,15 and 0)
+  --split T,V,S  --seed N                     (the project's group_splits, else 70,15,15; 0)
+  --ignore-group-splits                       deal the images at random whatever the project says
   --suppress-metres S                         (object_metres)
   --epochs N  --batch-size N  --tile N        (30, 16, 256; the tile a multiple of 32)
   --lr X  --weight-decay X                    (1e-3 and 1e-4; AdamW, cosine to 0)
@@ -393,9 +467,11 @@ mic detect-train PROJECT --metres M --pixels P [options]
 
 mic detect-mine PROJECT --detector FILE --out FILE.h5
   --threshold X  --max-negatives N            (0.1 and 500)
-  --new-split train|validate|test  --gsd METRES  --images DIR...  --device ...  --no-amp
+  --new-split train|validate|test  --ignore-group-splits
+  --gsd METRES  --images DIR...  --device ...  --no-amp
 
 mic detect --detector FILE --classifier FILE|RUN_DIR (--project P [--split S] | IMAGE|DIR... --gsd METRES)
+  --ignore-group-splits                       with --split: the detector's file alone says
   --threshold X                               (the detector's)
   --keep-rejected  --out FILE                 (detections.json in --out-dir)
   --out-dir DIR                               (detections_<UTC time>)
@@ -409,7 +485,9 @@ convolutions in half precision, the losses and the scores in single.
 `--out-dir`): `detector.h5` (the best epoch), `detector_last.h5`,
 `metrics.csv` (one line per epoch: loss, recall and false alarms per image
 at the floor and at the threshold, average precision, threshold, seconds),
-`splits.json` and `config.json`.
+`splits.json` (each image's path, group, split and labels, and whether the
+splits are the project's, `"sets": "group_splits"`, or `"dealt"` by the
+seed in the shares it gives) and `config.json`.
 
 ## A measured run
 

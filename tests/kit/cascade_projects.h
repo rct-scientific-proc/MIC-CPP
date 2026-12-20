@@ -16,8 +16,9 @@
 namespace mic::kit::cascade {
 
 // Writes the projects under `fixtures`/cascade (learn/, edge/ and its two
-// images folders, refuse/) and the stretch arrays into `h5`; returns the
-// "projects", "refusals" and "stretch" members of cascade_cases.json.
+// images folders, refuse/, sets/) and the stretch arrays into `h5`; returns
+// the "projects", "refusals", "stretch" and "sets" members of
+// cascade_cases.json.
 Json write_projects(const fs::path& fixtures, hid_t h5, std::uint64_t seed);
 
 // Works out the made-up cases, writing their arrays into `h5`; returns the

@@ -156,6 +156,17 @@ struct SplitDraw {
 SplitDraw split_images(const std::vector<std::string>& paths, std::int64_t t, std::int64_t v,
                        std::int64_t s, std::uint64_t seed);
 
+// ---- sets by group --------------------------------------------------------------------
+
+// The set GeoLabeller's group_splits gives an image of a project - "train",
+// "validate" or "test", or "none" when it is in no set - as the reader in
+// GeoLabeller's ICD (3.13) works it out, line for line: the entry for the
+// image's group with the slashes at its ends taken off, else for that path
+// cut back one '/' at a time; an entry that is not one of the four words is
+// passed over. `project` is the project document, `image` one of its images.
+// A group that is not text is no group.
+std::string set_of(const Json& project, const Json& image);
+
 // ---- pixels ---------------------------------------------------------------------------
 
 // numpy's percentile, method "linear", of values none of which is NaN, in
