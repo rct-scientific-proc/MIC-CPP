@@ -1,7 +1,8 @@
 # Building
 
 `mic` is built with CMake presets: LibTorch is downloaded by CMake, everything
-else comes from vcpkg. Each preset has a `-cpu` twin that needs no CUDA.
+else comes from vcpkg, apart from two compression libraries that Linux can
+supply itself. Each preset has a `-cpu` twin that needs no CUDA.
 
 ## Dependencies
 
@@ -10,6 +11,8 @@ else comes from vcpkg. Each preset has a `-cpu` twin that needs no CUDA.
 | LibTorch 2.15.0 | The official prebuilt archive from download.pytorch.org, downloaded by CMake on the first configure |
 | HDF5 (C library only), CLI11, nlohmann-json | vcpkg, versions pinned in `vcpkg.json` |
 | libtiff, libjpeg-turbo, stb_image (reading whole images for `mic infer` and the cascade) | vcpkg, the same way |
+| zlib (HDF5, libtiff) and zstd (libtiff) | Linux: the system's, when their development packages are installed ([below](#system-libraries-on-linux)); otherwise vcpkg. Windows: vcpkg |
+| Ninja (the build program) | The one on `PATH`; when there is none, version 1.13.2 downloaded by CMake ([below](#ninja)) |
 
 The LibTorch download is checked against a SHA-256 pinned in
 `cmake/MicLibTorch.cmake` and unpacked into a per-user cache, so it happens once
@@ -40,10 +43,73 @@ beside LibTorch.
 PyTorch publishes no Windows debug archive for 2.15.0, and a Debug build
 cannot link the release one. Use `RelWithDebInfo` for debugging.
 
+### Ninja
+
+The presets build with Ninja. A Ninja on `PATH` is used as it is. When there
+is none, the configure step downloads the official 1.13.2 release from
+github.com/ninja-build/ninja (under 1 MB), checks it against a SHA-256 pinned
+in `cmake/MicNinja.cmake`, and keeps it in the same per-user cache as LibTorch,
+so this too happens once per machine. It says so:
+
+```
+-- mic: no Ninja on PATH; using 1.13.2 at ~/.cache/mic-deps/ninja-1.13.2-linux-x64/ninja
+```
+
+- `-DMIC_FETCH_NINJA=OFF` never downloads one: with no Ninja on `PATH` the
+  configure step stops and lists the ways of installing it.
+- `-DCMAKE_MAKE_PROGRAM=<path>` names a Ninja that is not on `PATH`.
+
+Binaries are pinned for 64-bit x86 Windows and Linux; the Linux one runs on
+RHEL 8.
+
+### System libraries on Linux
+
+vcpkg builds each of its libraries from source that it downloads. On Linux
+the configure step first looks for the two compression libraries on the
+system, and tells vcpkg to build against those it finds in place of
+downloading its own:
+
+| | RHEL, Fedora | Debian, Ubuntu | Source vcpkg would download |
+|---|---|---|---|
+| zlib | `zlib-devel` | `zlib1g-dev` | github.com/madler/zlib |
+| zstd | `libzstd-devel` | `libzstd-dev` | github.com/facebook/zstd |
+
+Each is reported in the configure output, with the package to install when it
+is missing:
+
+```
+-- mic: zlib 1.2.11 from the system (/usr/lib64/libz.so)
+-- mic: zstd from vcpkg, which downloads and builds it: pkg-config knows no libzstd. For the system's, install libzstd-devel (RHEL, Fedora) or libzstd-dev (Debian, Ubuntu).
+```
+
+So where github.com/facebook cannot be reached, installing `libzstd-devel`
+(or `libzstd-dev`) takes that download away. The library has to be the
+distribution's own: `pkg-config` must know it without `PKG_CONFIG_PATH`, and
+its files must be in the system's directories (`/usr/include`, `/usr/lib64`,
+`/usr/lib/<arch>-linux-gnu`). zlib 1.2.11 and zstd 1.4.4, RHEL 8's, are the
+oldest accepted.
+
+- `-DMIC_SYSTEM_LIBS=ON` requires both: the configure step stops, naming the
+  packages, before vcpkg downloads anything.
+- `-DMIC_SYSTEM_LIBS=OFF` takes everything from vcpkg, as Windows does.
+
+When this changes in an existing build directory (a package installed or
+removed, or the switch), vcpkg builds the libraries that use the two once
+more, HDF5 and libtiff among them: a few minutes, once.
+
+With a library from the system, `mic` loads `libz.so.1` or `libzstd.so.1` at
+run time where vcpkg's copy would have been linked into it. The usual
+distributions install both by default: their package managers use them.
+
+The other libraries always come from vcpkg. `mic` needs HDF5 1.14, libtiff 4.5
+with zstd, libjpeg-turbo 3.0, nlohmann-json 3.9 and CLI11 2.3 or newer, and
+what RHEL 8 offers of them is older.
+
 ## Windows
 
 You need Visual Studio with the C++ workload (the Build Tools are enough),
 which brings CMake and Ninja, and vcpkg with `VCPKG_ROOT` pointing at it.
+With a CMake that came without Ninja, the build fetches [its own](#ninja).
 
 From an "x64 Native Tools Command Prompt" (or after running `vcvars64.bat`):
 
@@ -80,9 +146,15 @@ still runs against the stock system libraries.
 ```sh
 sudo dnf config-manager --set-enabled powertools        # ninja-build lives there
 sudo dnf install gcc-toolset-13 git curl zip unzip tar cmake ninja-build make \
-                 pkgconf-pkg-config perl nasm           # nasm: libjpeg-turbo's SIMD code
+                 pkgconf-pkg-config perl nasm \
+                 zlib-devel libzstd-devel
 git clone https://github.com/microsoft/vcpkg ~/vcpkg && ~/vcpkg/bootstrap-vcpkg.sh
 ```
+
+`nasm` is for libjpeg-turbo's SIMD code. `ninja-build` (and with it the
+powertools line) can be left out: the build then fetches [Ninja](#ninja).
+`zlib-devel` and `libzstd-devel` can be left out too: vcpkg then downloads and
+builds [those two](#system-libraries-on-linux) with the rest.
 
 For the CUDA build, add the toolkit from NVIDIA's repository:
 
@@ -128,6 +200,8 @@ cmake --install build/<preset> --prefix <folder>
 
 The folder can be moved or copied to another machine. It needs an NVIDIA
 driver there for the CUDA build, and nothing else: no CUDA toolkit, no Python.
+(A Linux build that took zlib and zstd [from the system](#system-libraries-on-linux)
+loads the other machine's `libz.so.1` and `libzstd.so.1`.)
 LibTorch is distributed as shared libraries only, so a single-file executable
 is not possible.
 
@@ -138,5 +212,7 @@ is not possible.
 | System | Windows 11 | AlmaLinux 8.10 under WSL 2 (glibc 2.28) |
 | Compiler | Visual Studio 18 Build Tools, MSVC 14.51 | gcc-toolset-13 (GCC 13.3) |
 | CMake | 4.3 | 3.26 |
+| Ninja | 1.13.2, Visual Studio's and the fetched one | 1.8.2 (ninja-build) and the fetched 1.13.2 |
+| zlib, zstd | vcpkg's | the system's 1.2.11 and 1.4.4, and vcpkg's |
 | CUDA toolkit | 13.5 | 13.2 |
 | LibTorch | 2.15.0 cu132 and cpu | 2.15.0 cu132 and cpu |

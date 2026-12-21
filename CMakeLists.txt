@@ -1,4 +1,15 @@
 cmake_minimum_required(VERSION 3.25)
+
+# ---- Before project() -------------------------------------------------------
+# project() is where CMake looks for the build program and where vcpkg's
+# toolchain installs the dependencies, so both of these come first:
+# a Ninja for a machine that has none (cmake/MicNinja.cmake), and, on Linux,
+# the system's zlib and zstd in place of vcpkg's (cmake/MicSystemLibs.cmake).
+include(cmake/MicNinja.cmake)
+mic_provide_ninja()
+include(cmake/MicSystemLibs.cmake)
+mic_use_system_libraries()
+
 project(mic VERSION 0.0.1 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
